@@ -8,6 +8,14 @@ from uuid import uuid4
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 
+from app.logging_config import log_event
+from app.metrics import (
+    IDEMPOTENCY_CONFLICTS_TOTAL,
+    IDEMPOTENCY_REPLAYS_TOTAL,
+    REDIS_ERRORS_TOTAL,
+    record_redis_fallback,
+)
+
 logger = logging.getLogger("payment_copilot.idempotency")
 
 _RELEASE_LOCK_LUA = """
@@ -72,7 +80,16 @@ class IdempotencyService:
         try:
             raw = await self.redis.get(self._resp_key(scope, key))
         except RedisError as exc:
-            logger.warning("Redis unavailable during idempotency cache lookup: %s", exc)
+            REDIS_ERRORS_TOTAL.inc()
+            record_redis_fallback("idempotency_lookup")
+            log_event(
+                logger,
+                logging.WARNING,
+                "redis_unavailable_fallback",
+                "Redis unavailable during idempotency cache lookup; falling back to Postgres",
+                scope=scope,
+                error=type(exc).__name__,
+            )
             return None
 
         if raw is None:
@@ -85,7 +102,25 @@ class IdempotencyService:
             body=data["body"],
         )
         if cached.request_hash != request_hash:
+            IDEMPOTENCY_CONFLICTS_TOTAL.labels(type="payload_mismatch").inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "idempotency_payload_mismatch",
+                "Idempotency-Key reused with a different request payload",
+                scope=scope,
+            )
             raise IdempotencyMismatchError("Idempotency-Key reused with a different request payload")
+
+        IDEMPOTENCY_REPLAYS_TOTAL.inc()
+        log_event(
+            logger,
+            logging.INFO,
+            "idempotency_replay",
+            "Serving cached idempotent response from Redis",
+            scope=scope,
+            source="redis",
+        )
         return cached
 
     async def acquire_lock(
@@ -106,7 +141,16 @@ class IdempotencyService:
         try:
             acquired = await self.redis.set(lock_key, token, nx=True, ex=self.lock_ttl_seconds)
         except RedisError as exc:
-            logger.warning("Redis unavailable during idempotency lock acquire: %s", exc)
+            REDIS_ERRORS_TOTAL.inc()
+            record_redis_fallback("idempotency_lock")
+            log_event(
+                logger,
+                logging.WARNING,
+                "redis_unavailable_fallback",
+                "Redis unavailable during idempotency lock acquire; falling back to Postgres",
+                scope=scope,
+                error=type(exc).__name__,
+            )
             return None, None
 
         if acquired:
@@ -117,6 +161,14 @@ class IdempotencyService:
         if cached is not None:
             return None, cached
 
+        IDEMPOTENCY_CONFLICTS_TOTAL.labels(type="in_flight").inc()
+        log_event(
+            logger,
+            logging.WARNING,
+            "idempotency_conflict",
+            "Concurrent request with same Idempotency-Key is still in flight",
+            scope=scope,
+        )
         raise IdempotencyConflictError("A request with this Idempotency-Key is currently in progress")
 
     async def save_response(
@@ -139,7 +191,16 @@ class IdempotencyService:
         try:
             await self.redis.set(self._resp_key(scope, key), payload, ex=self.ttl_seconds)
         except RedisError as exc:
-            logger.warning("Redis unavailable during idempotency cache write: %s", exc)
+            REDIS_ERRORS_TOTAL.inc()
+            record_redis_fallback("idempotency_write")
+            log_event(
+                logger,
+                logging.WARNING,
+                "redis_unavailable_fallback",
+                "Redis unavailable during idempotency cache write",
+                scope=scope,
+                error=type(exc).__name__,
+            )
 
     async def release_lock(self, *, scope: str, key: str, token: str | None) -> None:
         if token is None:
@@ -147,4 +208,12 @@ class IdempotencyService:
         try:
             await self.redis.eval(_RELEASE_LOCK_LUA, 1, self._lock_key(scope, key), token)
         except RedisError as exc:
-            logger.warning("Redis unavailable during idempotency lock release: %s", exc)
+            REDIS_ERRORS_TOTAL.inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "redis_unavailable_fallback",
+                "Redis unavailable during idempotency lock release",
+                scope=scope,
+                error=type(exc).__name__,
+            )

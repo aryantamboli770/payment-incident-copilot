@@ -4,6 +4,9 @@ import time
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 
+from app.logging_config import log_event
+from app.metrics import RATE_LIMITED_TOTAL, REDIS_ERRORS_TOTAL, record_redis_fallback
+
 logger = logging.getLogger("payment_copilot.rate_limit")
 
 
@@ -41,10 +44,29 @@ class FixedWindowRateLimiter:
                 results = await pipe.execute()
             count = int(results[0])
         except RedisError as exc:
-            logger.warning("Redis unavailable for rate limiting (failing open): %s", exc)
+            REDIS_ERRORS_TOTAL.inc()
+            record_redis_fallback("rate_limit")
+            log_event(
+                logger,
+                logging.WARNING,
+                "redis_unavailable_fallback",
+                "Redis unavailable for rate limiting; failing open",
+                error=type(exc).__name__,
+            )
             return
 
         if count > self.limit:
             window_end = (bucket + 1) * self.window_seconds
             retry_after = max(1, window_end - now)
+            RATE_LIMITED_TOTAL.inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "rate_limit_exceeded",
+                "Merchant exceeded fixed-window rate limit",
+                merchant_id=merchant_id,
+                count=count,
+                limit=self.limit,
+                retry_after=retry_after,
+            )
             raise RateLimitExceededError(retry_after=retry_after)

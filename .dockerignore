@@ -7,4 +7,7 @@ __pycache__/
 .DS_Store
 .venv/
 tests/
+prometheus/
+grafana/
+scripts/
 README.md

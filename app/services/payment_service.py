@@ -1,13 +1,24 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
+import time
 from typing import Any
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.logging_config import log_event, merchant_id_ctx, payment_id_ctx
+from app.metrics import (
+    DB_ERRORS_TOTAL,
+    GATEWAY_CALL_DURATION_SECONDS,
+    IDEMPOTENCY_CONFLICTS_TOTAL,
+    IDEMPOTENCY_REPLAYS_TOTAL,
+    PAYMENTS_TOTAL,
+    record_redis_fallback,
+)
 from app.models import Payment, Refund
 from app.schemas import (
     PaymentCreateRequest,
@@ -24,7 +35,9 @@ from app.services.idempotency import (
     compute_request_hash,
 )
 from app.services.rate_limit import FixedWindowRateLimiter
-from app.services.state_machine import PaymentStatus, transition_payment
+from app.services.state_machine import InvalidStateTransitionError, PaymentStatus, transition_payment
+
+logger = logging.getLogger("payment_copilot.payments")
 
 
 class PaymentNotFoundError(Exception):
@@ -92,6 +105,19 @@ class PaymentService:
         )
         return jsonable_encoder(payload)
 
+    def _log_db_error(self, operation: str, exc: SQLAlchemyError) -> None:
+        DB_ERRORS_TOTAL.labels(operation=operation).inc()
+        short_msg = str(exc).splitlines()[0][:200] if str(exc) else ""
+        log_event(
+            logger,
+            logging.ERROR,
+            "db_error",
+            "Database error during payment operation",
+            operation=operation,
+            error_class=type(exc).__name__,
+            error_message=short_msg,
+        )
+
     async def _replay_payment_from_db(
         self,
         *,
@@ -99,10 +125,31 @@ class PaymentService:
         idempotency_key: str,
         request_hash: str,
     ) -> ServiceResult:
+        payment_id_ctx.set(str(existing.id))
+        record_redis_fallback("idempotency_lookup")
+
         if existing.request_hash != request_hash:
+            IDEMPOTENCY_CONFLICTS_TOTAL.labels(type="payload_mismatch").inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "idempotency_payload_mismatch",
+                "Idempotency-Key reused with a different payload (Postgres fallback)",
+                scope="payment",
+                source="postgres",
+            )
             raise IdempotencyMismatchError("Idempotency-Key reused with a different request payload")
 
         if existing.status in (PaymentStatus.CREATED, PaymentStatus.PROCESSING):
+            IDEMPOTENCY_CONFLICTS_TOTAL.labels(type="in_flight").inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "idempotency_conflict",
+                "Concurrent payment with same Idempotency-Key is in flight (Postgres fallback)",
+                scope="payment",
+                source="postgres",
+            )
             raise IdempotencyConflictError("A request with this Idempotency-Key is currently in progress")
 
         if existing.status == PaymentStatus.FAILED and existing.failure_reason == "gateway_timeout":
@@ -117,6 +164,15 @@ class PaymentService:
             refunded_total = await self._get_refunded_total(existing.id)
             body = self._serialize_payment(existing, refunded_amount_minor=refunded_total)
 
+        IDEMPOTENCY_REPLAYS_TOTAL.inc()
+        log_event(
+            logger,
+            logging.INFO,
+            "idempotency_replay",
+            "Serving replayed payment response from Postgres fallback",
+            scope="payment",
+            source="postgres",
+        )
         await self.idempotency.save_response(
             scope="payment",
             key=idempotency_key,
@@ -137,6 +193,7 @@ class PaymentService:
         idempotency_key: str,
         request: PaymentCreateRequest,
     ) -> ServiceResult:
+        merchant_id_ctx.set(request.merchant_id)
         await self.rate_limiter.check_and_increment(request.merchant_id)
 
         request_hash = compute_request_hash(request.model_dump())
@@ -148,6 +205,8 @@ class PaymentService:
         )
         if cached is not None:
             pid = cached.body.get("id") or cached.body.get("payment_id")
+            if pid:
+                payment_id_ctx.set(str(pid))
             return ServiceResult(
                 status_code=cached.status_code,
                 body=cached.body,
@@ -162,6 +221,8 @@ class PaymentService:
         )
         if raced_cached is not None:
             pid = raced_cached.body.get("id") or raced_cached.body.get("payment_id")
+            if pid:
+                payment_id_ctx.set(str(pid))
             return ServiceResult(
                 status_code=raced_cached.status_code,
                 body=raced_cached.body,
@@ -201,7 +262,6 @@ class PaymentService:
                     await self.session.flush()
                     payment_id = payment.id
             except IntegrityError:
-                # Concurrent insert won in Postgres when Redis was empty or unavailable.
                 async with self.session.begin():
                     existing = (
                         await self.session.execute(
@@ -215,9 +275,22 @@ class PaymentService:
                         idempotency_key=idempotency_key,
                         request_hash=request_hash,
                     )
+            except SQLAlchemyError as exc:
+                self._log_db_error("create_payment", exc)
+                raise
 
             assert payment_id is not None
+            payment_id_ctx.set(str(payment_id))
+            log_event(
+                logger,
+                logging.INFO,
+                "payment_created",
+                "Payment record created and moved to processing",
+                amount_minor=request.amount_minor,
+                currency=request.currency,
+            )
 
+            gw_start = time.perf_counter()
             try:
                 gateway_result = await self.gateway.charge(
                     payment_id=payment_id,
@@ -227,18 +300,40 @@ class PaymentService:
                     payment_token=request.payment_token,
                 )
             except GatewayTimeoutError:
-                async with self.session.begin():
-                    locked_payment = (
-                        await self.session.execute(
-                            select(Payment).where(Payment.id == payment_id).with_for_update()
-                        )
-                    ).scalar_one()
-                    locked_payment.status = transition_payment(
-                        locked_payment.status,
-                        PaymentStatus.FAILED,
-                    ).value
-                    locked_payment.failure_reason = "gateway_timeout"
-                    locked_payment.updated_at = datetime.now(timezone.utc)
+                GATEWAY_CALL_DURATION_SECONDS.labels(outcome="timeout").observe(
+                    time.perf_counter() - gw_start
+                )
+                PAYMENTS_TOTAL.labels(status="timeout").inc()
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "gateway_timeout",
+                    "Upstream gateway timed out while charging payment",
+                )
+                try:
+                    async with self.session.begin():
+                        locked_payment = (
+                            await self.session.execute(
+                                select(Payment).where(Payment.id == payment_id).with_for_update()
+                            )
+                        ).scalar_one()
+                        locked_payment.status = transition_payment(
+                            locked_payment.status,
+                            PaymentStatus.FAILED,
+                        ).value
+                        locked_payment.failure_reason = "gateway_timeout"
+                        locked_payment.updated_at = datetime.now(timezone.utc)
+                except SQLAlchemyError as exc:
+                    self._log_db_error("payment_timeout_update", exc)
+                    raise
+
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "payment_failed",
+                    "Payment marked failed due to gateway timeout",
+                    failure_reason="gateway_timeout",
+                )
 
                 timeout_body: dict[str, Any] = {
                     "detail": "Gateway timeout",
@@ -259,32 +354,71 @@ class PaymentService:
                     payment_id=payment_id,
                 )
 
-            async with self.session.begin():
-                locked_payment = (
-                    await self.session.execute(
-                        select(Payment).where(Payment.id == payment_id).with_for_update()
-                    )
-                ).scalar_one()
-                if gateway_result.approved:
-                    locked_payment.status = transition_payment(
-                        locked_payment.status,
-                        PaymentStatus.SUCCESS,
-                    ).value
-                    locked_payment.updated_at = datetime.now(timezone.utc)
-                    await ledger_service.record_payment_entries(
-                        self.session,
-                        payment_id=locked_payment.id,
-                        amount_minor=locked_payment.amount_minor,
+            gw_duration = time.perf_counter() - gw_start
+            GATEWAY_CALL_DURATION_SECONDS.labels(
+                outcome="approved" if gateway_result.approved else "declined"
+            ).observe(gw_duration)
+
+            try:
+                async with self.session.begin():
+                    locked_payment = (
+                        await self.session.execute(
+                            select(Payment).where(Payment.id == payment_id).with_for_update()
+                        )
+                    ).scalar_one()
+                    if gateway_result.approved:
+                        locked_payment.status = transition_payment(
+                            locked_payment.status,
+                            PaymentStatus.SUCCESS,
+                        ).value
+                        locked_payment.updated_at = datetime.now(timezone.utc)
+                        await ledger_service.record_payment_entries(
+                            self.session,
+                            payment_id=locked_payment.id,
+                            amount_minor=locked_payment.amount_minor,
+                        )
+                    else:
+                        locked_payment.status = transition_payment(
+                            locked_payment.status,
+                            PaymentStatus.FAILED,
+                        ).value
+                        locked_payment.failure_reason = gateway_result.failure_reason
+                        locked_payment.updated_at = datetime.now(timezone.utc)
+
+                    response_body = self._serialize_payment(locked_payment, refunded_amount_minor=0)
+            except SQLAlchemyError as exc:
+                self._log_db_error("payment_finalize", exc)
+                raise
+
+            if gateway_result.approved:
+                PAYMENTS_TOTAL.labels(status="success").inc()
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "payment_succeeded",
+                    "Payment captured successfully",
+                    amount_minor=request.amount_minor,
+                    currency=request.currency,
+                )
+            else:
+                if gateway_result.failure_reason == "card_declined":
+                    PAYMENTS_TOTAL.labels(status="declined").inc()
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "gateway_declined",
+                        "Gateway declined payment charge",
+                        failure_reason=gateway_result.failure_reason,
                     )
                 else:
-                    locked_payment.status = transition_payment(
-                        locked_payment.status,
-                        PaymentStatus.FAILED,
-                    ).value
-                    locked_payment.failure_reason = gateway_result.failure_reason
-                    locked_payment.updated_at = datetime.now(timezone.utc)
-
-                response_body = self._serialize_payment(locked_payment, refunded_amount_minor=0)
+                    PAYMENTS_TOTAL.labels(status="failed").inc()
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "payment_failed",
+                    "Payment failed after gateway response",
+                    failure_reason=gateway_result.failure_reason,
+                )
 
             await self.idempotency.save_response(
                 scope="payment",
@@ -307,25 +441,31 @@ class PaymentService:
             )
 
     async def get_payment(self, payment_id: UUID) -> PaymentResponse:
-        async with self.session.begin():
-            payment = (
-                await self.session.execute(select(Payment).where(Payment.id == payment_id))
-            ).scalar_one_or_none()
-            if payment is None:
-                raise PaymentNotFoundError(f"Payment {payment_id} not found")
-            refunded_total = await self._get_refunded_total(payment.id)
-            return PaymentResponse(
-                id=payment.id,
-                idempotency_key=payment.idempotency_key,
-                merchant_id=payment.merchant_id,
-                amount_minor=payment.amount_minor,
-                currency=payment.currency,
-                status=payment.status,
-                failure_reason=payment.failure_reason,
-                refunded_amount_minor=refunded_total,
-                created_at=payment.created_at,
-                updated_at=payment.updated_at,
-            )
+        payment_id_ctx.set(str(payment_id))
+        try:
+            async with self.session.begin():
+                payment = (
+                    await self.session.execute(select(Payment).where(Payment.id == payment_id))
+                ).scalar_one_or_none()
+                if payment is None:
+                    raise PaymentNotFoundError(f"Payment {payment_id} not found")
+                merchant_id_ctx.set(payment.merchant_id)
+                refunded_total = await self._get_refunded_total(payment.id)
+                return PaymentResponse(
+                    id=payment.id,
+                    idempotency_key=payment.idempotency_key,
+                    merchant_id=payment.merchant_id,
+                    amount_minor=payment.amount_minor,
+                    currency=payment.currency,
+                    status=payment.status,
+                    failure_reason=payment.failure_reason,
+                    refunded_amount_minor=refunded_total,
+                    created_at=payment.created_at,
+                    updated_at=payment.updated_at,
+                )
+        except SQLAlchemyError as exc:
+            self._log_db_error("get_payment", exc)
+            raise
 
     async def _replay_refund_from_db(
         self,
@@ -336,13 +476,33 @@ class PaymentService:
         idempotency_key: str,
         request_hash: str,
     ) -> ServiceResult:
+        record_redis_fallback("idempotency_lookup")
         if existing_refund.payment_id != payment_id or existing_refund.amount_minor != amount_minor:
+            IDEMPOTENCY_CONFLICTS_TOTAL.labels(type="payload_mismatch").inc()
+            log_event(
+                logger,
+                logging.WARNING,
+                "idempotency_payload_mismatch",
+                "Refund Idempotency-Key reused with a different payload (Postgres fallback)",
+                scope="refund",
+                source="postgres",
+            )
             raise IdempotencyMismatchError("Idempotency-Key reused with a different refund payload")
 
         parent_payment = (
             await self.session.execute(select(Payment).where(Payment.id == existing_refund.payment_id))
         ).scalar_one()
+        merchant_id_ctx.set(parent_payment.merchant_id)
         body = self._serialize_refund(existing_refund, payment_status=parent_payment.status)
+        IDEMPOTENCY_REPLAYS_TOTAL.inc()
+        log_event(
+            logger,
+            logging.INFO,
+            "idempotency_replay",
+            "Serving replayed refund response from Postgres fallback",
+            scope="refund",
+            source="postgres",
+        )
         await self.idempotency.save_response(
             scope="refund",
             key=idempotency_key,
@@ -364,6 +524,7 @@ class PaymentService:
         idempotency_key: str,
         request: RefundCreateRequest,
     ) -> ServiceResult:
+        payment_id_ctx.set(str(payment_id))
         request_hash = compute_request_hash(
             {"payment_id": str(payment_id), "amount_minor": request.amount_minor}
         )
@@ -417,18 +578,43 @@ class PaymentService:
                         )
                     ).scalar_one_or_none()
                     if payment is None:
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "refund_rejected",
+                            "Refund rejected because payment was not found",
+                            reason="payment_not_found",
+                        )
                         raise PaymentNotFoundError(f"Payment {payment_id} not found")
 
-                    # Validate state machine allows refunding before checking amounts.
+                    merchant_id_ctx.set(payment.merchant_id)
+
                     if payment.status not in (
                         PaymentStatus.SUCCESS.value,
                         PaymentStatus.PARTIALLY_REFUNDED.value,
                     ):
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "refund_rejected",
+                            "Refund rejected due to invalid payment state",
+                            reason="invalid_state",
+                            current_status=payment.status,
+                        )
                         transition_payment(payment.status, PaymentStatus.REFUNDED)
 
                     already_refunded = await self._get_refunded_total(payment.id)
                     new_total = already_refunded + request.amount_minor
                     if new_total > payment.amount_minor:
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "refund_rejected",
+                            "Refund rejected because amount exceeds remaining refundable balance",
+                            reason="amount_exceeded",
+                            requested_minor=request.amount_minor,
+                            remaining_minor=payment.amount_minor - already_refunded,
+                        )
                         raise RefundAmountExceededError(
                             f"Refund amount {request.amount_minor} exceeds remaining refundable amount "
                             f"{payment.amount_minor - already_refunded}"
@@ -474,6 +660,21 @@ class PaymentService:
                         idempotency_key=idempotency_key,
                         request_hash=request_hash,
                     )
+            except (PaymentNotFoundError, InvalidStateTransitionError, RefundAmountExceededError):
+                raise
+            except SQLAlchemyError as exc:
+                self._log_db_error("create_refund", exc)
+                raise
+
+            log_event(
+                logger,
+                logging.INFO,
+                "refund_created",
+                "Refund created and ledger reversed",
+                refund_id=response_body["id"],
+                amount_minor=request.amount_minor,
+                payment_status=response_body["payment_status"],
+            )
 
             await self.idempotency.save_response(
                 scope="refund",

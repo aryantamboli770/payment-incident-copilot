@@ -97,3 +97,48 @@ docker compose stop valkey
 curl -i http://localhost:8000/health
 docker compose start valkey
 ```
+
+## Observability (Step 2)
+
+### Structured JSON Logs
+Every log line emitted to stdout is a single JSON object containing:
+- `ts` (ISO8601 UTC), `level`, `logger`, `event`, `message`
+- `request_id` (from `X-Request-ID` header or generated UUID, echoed back in `X-Request-ID`)
+- `payment_id` and `merchant_id` (automatically attached via `contextvars` when known)
+- Event-specific metadata (e.g., `method`, `route` template, `status`, `duration_ms`, `failure_reason`)
+
+Key `event` values: `http_request`, `payment_created`, `payment_succeeded`, `payment_failed`, `gateway_timeout`, `gateway_declined`, `idempotency_replay`, `idempotency_conflict`, `idempotency_payload_mismatch`, `redis_unavailable_fallback`, `rate_limit_exceeded`, `db_error`, `ledger_written`, `refund_created`, `refund_rejected`. Request bodies and `payment_token` are never logged.
+
+### Prometheus Metrics (`GET /metrics`)
+- `http_requests_total{method, route, status}`
+- `http_request_duration_seconds{method, route}`
+- `http_requests_in_progress`
+- `payments_total{status}` (`success`, `failed`, `declined`, `timeout`)
+- `gateway_call_duration_seconds{outcome}` (`approved`, `declined`, `timeout`)
+- `idempotency_replays_total`
+- `idempotency_conflicts_total{type}` (`in_flight`, `payload_mismatch`)
+- `rate_limited_total`
+- `redis_errors_total`
+- `redis_fallback_total{component}` (increments on Redis/Valkey fallback by component: `rate_limit`, `idempotency_lookup`, `idempotency_lock`, `idempotency_write`)
+- `db_errors_total{operation}`
+- `db_pool_in_use`, `db_pool_size`
+- `ledger_balanced`, `ledger_debits_minor`, `ledger_credits_minor`, `ledger_check_errors_total` (refreshed every 15s)
+- `app_dependency_up{dependency}` (`postgres`, `redis`, refreshed every 15s)
+
+Open Prometheus at <http://localhost:9090>. It scrapes `app:8000/metrics` and itself every 5 seconds with 24h retention.
+
+### Traffic Generator
+Runs on the host using your Python 3.9+ virtual environment (`asyncio` + `httpx` only):
+
+```bash
+.venv/bin/python scripts/traffic.py --rps 5 --duration 60 --merchants 5
+```
+
+Defaults distribute load across 5 merchants (~60 req/min/merchant), staying below the default `RATE_LIMIT_REQUESTS_PER_MINUTE=100` limit. Override `RATE_LIMIT_REQUESTS_PER_MINUTE` in `.env` if testing higher RPS with fewer merchants.
+
+### Optional Grafana Dashboard
+Grafana is excluded from the default stack so it is not pulled or started automatically. To launch it on <http://localhost:3000> with the pre-provisioned Prometheus datasource and overview dashboard:
+
+```bash
+docker compose --profile dashboard up -d
+```

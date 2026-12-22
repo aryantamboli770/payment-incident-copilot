@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -289,3 +291,139 @@ async def test_9_health_returns_503_when_valkey_down():
                 await asyncio.sleep(0.5)
             else:
                 pytest.fail("Valkey did not recover in time after restart")
+
+
+def _extract_metric_value(metrics_text: str, metric_line_prefix: str) -> float:
+    pattern = re.compile(rf"^{re.escape(metric_line_prefix)}\s+([0-9eE+\-\.]+)$", re.MULTILINE)
+    match = pattern.search(metrics_text)
+    return float(match.group(1)) if match else 0.0
+
+
+@pytest.mark.asyncio
+async def test_10_metrics_endpoint_exposes_core_metrics():
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        resp = await client.get("/metrics")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "http_requests_total" in body
+        assert "payments_total" in body
+
+
+@pytest.mark.asyncio
+async def test_11_payment_increments_payments_total_metric():
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        before_text = (await client.get("/metrics")).text
+        before_val = _extract_metric_value(before_text, 'payments_total{status="success"}')
+
+        resp = await client.post(
+            "/payments",
+            headers={"Idempotency-Key": _new_key("metric-succ")},
+            json={
+                "merchant_id": _new_merchant(),
+                "amount_minor": 1200,
+                "currency": "INR",
+                "payment_token": "tok_success",
+            },
+        )
+        assert resp.status_code == 201
+
+        after_text = (await client.get("/metrics")).text
+        after_val = _extract_metric_value(after_text, 'payments_total{status="success"}')
+        assert after_val == before_val + 1.0
+
+
+@pytest.mark.asyncio
+async def test_12_request_id_generated_and_echoed():
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        auto_resp = await client.get("/health")
+        assert auto_resp.status_code == 200
+        assert auto_resp.headers.get("X-Request-ID")
+
+        supplied = f"req-test-{uuid4().hex}"
+        echo_resp = await client.get("/health", headers={"X-Request-ID": supplied})
+        assert echo_resp.status_code == 200
+        assert echo_resp.headers.get("X-Request-ID") == supplied
+
+
+@pytest.mark.asyncio
+async def test_13_payment_log_line_is_valid_json_with_ids():
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI not available to inspect app logs")
+
+    req_id = f"req-log-{uuid4().hex}"
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        resp = await client.post(
+            "/payments",
+            headers={
+                "Idempotency-Key": _new_key("log-json"),
+                "X-Request-ID": req_id,
+            },
+            json={
+                "merchant_id": _new_merchant(),
+                "amount_minor": 500,
+                "currency": "USD",
+                "payment_token": "tok_success",
+            },
+        )
+        assert resp.status_code == 201
+        payment_id = resp.json()["id"]
+
+    await asyncio.sleep(0.2)
+    logs = subprocess.run(
+        ["docker", "compose", "logs", "--no-log-prefix", "--tail", "200", "app"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+    matched_lines = []
+    for line in logs.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        parsed = json.loads(line)
+        if parsed.get("request_id") == req_id:
+            matched_lines.append(parsed)
+
+    assert len(matched_lines) >= 1
+    assert any(entry.get("payment_id") == payment_id for entry in matched_lines)
+
+
+@pytest.mark.asyncio
+async def test_14_redis_fallback_metric_increments_when_valkey_down():
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI not available to stop/start valkey")
+
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=15.0) as client:
+        try:
+            subprocess.run(["docker", "compose", "stop", "valkey"], check=True, capture_output=True)
+
+            resp = await client.post(
+                "/payments",
+                headers={"Idempotency-Key": _new_key("valkey-down")},
+                json={
+                    "merchant_id": _new_merchant(),
+                    "amount_minor": 1000,
+                    "currency": "INR",
+                    "payment_token": "tok_success",
+                },
+            )
+            assert resp.status_code == 201
+            assert resp.json()["status"] == "success"
+
+            metrics_text = (await client.get("/metrics")).text
+            val = _extract_metric_value(
+                metrics_text,
+                'redis_fallback_total{component="idempotency_lookup"}',
+            )
+            assert val >= 1.0
+        finally:
+            subprocess.run(["docker", "compose", "start", "valkey"], check=True, capture_output=True)
+            for _ in range(20):
+                check = await client.get("/health")
+                if check.status_code == 200:
+                    break
+                await asyncio.sleep(0.5)
+            else:
+                pytest.fail("Valkey did not recover in time after restart")
+

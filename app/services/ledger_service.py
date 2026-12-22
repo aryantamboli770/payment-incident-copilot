@@ -1,10 +1,14 @@
+import logging
 from uuid import UUID
 
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.logging_config import log_event
 from app.models import Account, LedgerEntry
 from app.schemas import LedgerVerifyResponse
+
+logger = logging.getLogger("payment_copilot.ledger")
 
 CUSTOMER_CLEARING_ACCOUNT = "customer_clearing"
 MERCHANT_PAYABLE_ACCOUNT = "merchant_payable"
@@ -47,6 +51,15 @@ async def record_payment_entries(
             ),
         ]
     )
+    log_event(
+        logger,
+        logging.INFO,
+        "ledger_written",
+        "Appended payment ledger entries",
+        entry_type="payment",
+        payment_id=str(payment_id),
+        amount_minor=amount_minor,
+    )
 
 
 async def record_refund_entries(
@@ -75,6 +88,16 @@ async def record_refund_entries(
                 amount_minor=amount_minor,
             ),
         ]
+    )
+    log_event(
+        logger,
+        logging.INFO,
+        "ledger_written",
+        "Appended refund ledger entries",
+        entry_type="refund",
+        payment_id=str(payment_id),
+        refund_id=str(refund_id),
+        amount_minor=amount_minor,
     )
 
 

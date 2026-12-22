@@ -1,0 +1,109 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum by (route) (rate(http_requests_total[1m]))", "legendFormat": "{{route}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Payment Success Rate (%)",
+      "type": "gauge",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } },
+      "targets": [
+        {
+          "expr": "100 * sum(rate(http_requests_total{route=\"/payments\",status=~\"2..\"}[1m])) / sum(rate(http_requests_total{route=\"/payments\"}[1m]))",
+          "legendFormat": "Success %"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP Latency p50 / p95 / p99 (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Error Rate by Status (4xx/5xx)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum by (status) (rate(http_requests_total{status=~\"4..|5..\"}[1m]))", "legendFormat": "HTTP {{status}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Payments by Status (rate/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "sum by (status) (rate(payments_total[1m]))", "legendFormat": "{{status}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Gateway Latency p99 (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le, outcome) (rate(gateway_call_duration_seconds_bucket[1m])))", "legendFormat": "p99 {{outcome}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Rate Limited & Idempotent Replays",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "rate_limited_total", "legendFormat": "rate_limited_total" },
+        { "expr": "idempotency_replays_total", "legendFormat": "idempotency_replays_total" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Dependencies Up/Down",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "app_dependency_up", "legendFormat": "{{dependency}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Ledger Balanced (1=ok, 0=unbalanced)",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        { "expr": "ledger_balanced", "legendFormat": "ledger_balanced" }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "title": "Payment Incident Copilot (lite)",
+  "uid": "payment-copilot-overview"
+}
