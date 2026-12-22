@@ -35,6 +35,8 @@ def get_payment_service(
     gateway = TestModeGateway(
         latency_ms=settings.gateway_latency_ms,
         timeout_ms=settings.gateway_timeout_ms,
+        api_key=settings.gateway_api_key,
+        expected_api_key=settings.gateway_expected_api_key,
     )
     return PaymentService(
         session=session,

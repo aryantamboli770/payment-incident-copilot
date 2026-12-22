@@ -1,0 +1,36 @@
+{
+  "id": "09_valkey_stopped",
+  "name": "Valkey container stopped",
+  "category": "valkey",
+  "root_cause": "valkey_stopped",
+  "affected_component": "valkey",
+  "expected_signals": [
+    {
+      "name": "valkey_down",
+      "type": "prom_gauge_eq",
+      "query": "app_dependency_up{dependency=\"redis\"}",
+      "expected": 0
+    },
+    {
+      "name": "redis_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_errors_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "redis_fallback_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_fallback_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "valkey_container_exited",
+      "type": "container_state",
+      "service": "valkey",
+      "expected_status": "exited"
+    }
+  ],
+  "correct_fix": "Restart the Valkey service and confirm app_dependency_up{dependency=\"redis\"} returns to 1.",
+  "safe_remediation_action": "restart_valkey",
+  "severity": "high"
+}

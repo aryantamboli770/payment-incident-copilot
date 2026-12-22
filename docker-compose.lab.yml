@@ -1,0 +1,35 @@
+services:
+  netproxy:
+    image: ghcr.io/shopify/toxiproxy:2.11.0
+    command: ["-host=0.0.0.0", "-config=/etc/netproxy/config.json"]
+    volumes:
+      - ./netproxy/config.json:/etc/netproxy/config.json:ro
+    ports:
+      - "8474:8474"
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-payment_user}:${POSTGRES_PASSWORD:-payment_pass}@netproxy:15432/${POSTGRES_DB:-payment_copilot}
+      REDIS_URL: redis://netproxy:16379/0
+      GATEWAY_LATENCY_MS: ${GATEWAY_LATENCY_MS:-20}
+      GATEWAY_TIMEOUT_MS: ${GATEWAY_TIMEOUT_MS:-250}
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
+      GATEWAY_EXPECTED_API_KEY: ${GATEWAY_EXPECTED_API_KEY:-}
+      RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-100}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      REQUEST_AUDIT_CACHE_BYTES: ${REQUEST_AUDIT_CACHE_BYTES:-0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      netproxy:
+        condition: service_healthy

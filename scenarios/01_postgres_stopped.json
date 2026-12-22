@@ -1,0 +1,30 @@
+{
+  "id": "01_postgres_stopped",
+  "name": "PostgreSQL container stopped",
+  "category": "postgres",
+  "root_cause": "postgres_stopped",
+  "affected_component": "postgres",
+  "expected_signals": [
+    {
+      "name": "postgres_down",
+      "type": "prom_gauge_eq",
+      "query": "app_dependency_up{dependency=\"postgres\"}",
+      "expected": 0
+    },
+    {
+      "name": "db_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "postgres_container_exited",
+      "type": "container_state",
+      "service": "postgres",
+      "expected_status": "exited"
+    }
+  ],
+  "correct_fix": "Restart the PostgreSQL service and confirm health checks and DB connections recover.",
+  "safe_remediation_action": "restart_postgres",
+  "severity": "critical"
+}

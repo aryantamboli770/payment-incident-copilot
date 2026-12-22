@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     database_url: str = "postgresql+asyncpg://payment_user:payment_pass@postgres:5432/payment_copilot"
+    db_pool_size: int = 20
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 30
     redis_url: str = "redis://valkey:6379/0"
 
     idempotency_ttl_seconds: int = 86400
@@ -21,6 +24,10 @@ class Settings(BaseSettings):
 
     gateway_latency_ms: int = 20
     gateway_timeout_ms: int = 250
+    gateway_api_key: str = ""
+    gateway_expected_api_key: str = ""
+
+    request_audit_cache_bytes: int = 0
 
 
 @lru_cache

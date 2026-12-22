@@ -9,5 +9,8 @@ __pycache__/
 tests/
 prometheus/
 grafana/
+netproxy/
 scripts/
+scenarios/
+runs/
 README.md

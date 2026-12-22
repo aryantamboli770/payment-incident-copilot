@@ -33,9 +33,18 @@ class PaymentGateway(Protocol):
 class TestModeGateway:
     """Simulated test-mode gateway (no real money movement)."""
 
-    def __init__(self, *, latency_ms: int = 20, timeout_ms: int = 250) -> None:
+    def __init__(
+        self,
+        *,
+        latency_ms: int = 20,
+        timeout_ms: int = 250,
+        api_key: str = "",
+        expected_api_key: str = "",
+    ) -> None:
         self.latency_ms = max(0, latency_ms)
         self.timeout_ms = max(0, timeout_ms)
+        self.api_key = api_key
+        self.expected_api_key = expected_api_key
 
     async def charge(
         self,
@@ -46,6 +55,9 @@ class TestModeGateway:
         currency: str,
         payment_token: str,
     ) -> GatewayResult:
+        if self.expected_api_key and self.api_key != self.expected_api_key:
+            return GatewayResult(approved=False, failure_reason="gateway_auth_failed")
+
         if payment_token == "tok_timeout":
             if self.timeout_ms > 0:
                 await asyncio.sleep(self.timeout_ms / 1000.0)

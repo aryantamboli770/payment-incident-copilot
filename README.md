@@ -142,3 +142,18 @@ Grafana is excluded from the default stack so it is not pulled or started automa
 ```bash
 docker compose --profile dashboard up -d
 ```
+
+## Incident Lab (Step 3 — Phase 1)
+
+Scenarios run in an isolated Compose project (`payment_lab`) using [docker-compose.lab.yml](file:///Users/aryantamboli/Downloads/Project%20of%20Aruu/payment_copilot/docker-compose.lab.yml) with `netproxy` (Toxiproxy) in front of PostgreSQL and Valkey so dev volumes are never touched. Ground truth lives strictly in `scenarios/<id>.json`, and collected run artifacts are saved to `runs/<id>/<timestamp>/` (gitignored).
+
+```bash
+.venv/bin/python scripts/scenario.py list
+.venv/bin/python scripts/scenario.py run 00_healthy
+.venv/bin/python scripts/scenario.py run --all
+.venv/bin/python scripts/scenario.py reset
+```
+
+Each run performs: reset clean stack → 30s baseline → save baseline evidence → apply scenario & recreate `app` → 60s observe → collect logs/metrics/containers/events → verify signals relative to baseline → reset.
+
+`scripts/traffic.py` also supports `--timeout-ratio`, `--decline-ratio`, and `--replay-ratio`.

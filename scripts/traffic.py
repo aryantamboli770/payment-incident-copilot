@@ -62,13 +62,17 @@ async def send_one(
     merchants: List[str],
     recent_payments: Deque[Tuple[str, Dict[str, object]]],
     refundable_payments: Deque[Tuple[str, int]],
+    mix_success: float,
+    mix_decline: float,
+    mix_timeout: float,
+    mix_replay: float,
 ) -> Tuple[str, float]:
     """Send a single traffic event and return (status_label, latency_ms)."""
     req_id = str(uuid4())
     roll = random.random()
 
-    t_replay = MIX_SUCCESS + MIX_DECLINE + MIX_TIMEOUT
-    t_refund = t_replay + MIX_REPLAY
+    t_replay = mix_success + mix_decline + mix_timeout
+    t_refund = t_replay + mix_replay
 
     method = "POST"
     path = "/payments"
@@ -92,9 +96,9 @@ async def send_one(
         body = dict(prev_body)
         action = "replay"
     else:
-        if roll < MIX_SUCCESS:
+        if roll < mix_success:
             token = "tok_success"
-        elif roll < MIX_SUCCESS + MIX_DECLINE:
+        elif roll < mix_success + mix_decline:
             token = "tok_decline"
         else:
             token = "tok_timeout"
@@ -128,6 +132,15 @@ async def send_one(
 
 
 async def run_traffic(args: argparse.Namespace) -> None:
+    mix_decline = max(0.0, min(1.0, float(args.decline_ratio)))
+    mix_timeout = max(0.0, min(1.0, float(args.timeout_ratio)))
+    mix_replay = max(0.0, min(1.0, float(args.replay_ratio)))
+    mix_refund = MIX_REFUND
+    other = mix_decline + mix_timeout + mix_replay
+    if other + mix_refund > 1.0:
+        mix_refund = max(0.0, 1.0 - other)
+    mix_success = max(0.0, 1.0 - mix_decline - mix_timeout - mix_replay - mix_refund)
+
     merchants = [f"merch_traf_{i + 1}" for i in range(max(1, args.merchants))]
     recent_payments: Deque[Tuple[str, Dict[str, object]]] = deque(maxlen=200)
     refundable_payments: Deque[Tuple[str, int]] = deque(maxlen=200)
@@ -164,7 +177,16 @@ async def run_traffic(args: argparse.Namespace) -> None:
                     break
 
                 task = asyncio.create_task(
-                    send_one(client, merchants, recent_payments, refundable_payments)
+                    send_one(
+                        client,
+                        merchants,
+                        recent_payments,
+                        refundable_payments,
+                        mix_success,
+                        mix_decline,
+                        mix_timeout,
+                        mix_replay,
+                    )
                 )
                 pending.add(task)
                 task.add_done_callback(lambda t: (pending.discard(t), _record(t)))
@@ -209,6 +231,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--base-url", type=str, default="http://localhost:8000", help="API base URL")
     parser.add_argument("--merchants", type=int, default=5, help="Number of simulated merchants")
+    parser.add_argument("--timeout-ratio", type=float, default=MIX_TIMEOUT, help="Fraction of timeout tokens")
+    parser.add_argument("--decline-ratio", type=float, default=MIX_DECLINE, help="Fraction of decline tokens")
+    parser.add_argument("--replay-ratio", type=float, default=MIX_REPLAY, help="Fraction of idempotent replays")
     return parser.parse_args(argv)
 
 

@@ -105,7 +105,7 @@ class PaymentService:
         )
         return jsonable_encoder(payload)
 
-    def _log_db_error(self, operation: str, exc: SQLAlchemyError) -> None:
+    def _log_db_error(self, operation: str, exc: Exception) -> None:
         DB_ERRORS_TOTAL.labels(operation=operation).inc()
         short_msg = str(exc).splitlines()[0][:200] if str(exc) else ""
         log_event(
@@ -275,7 +275,7 @@ class PaymentService:
                         idempotency_key=idempotency_key,
                         request_hash=request_hash,
                     )
-            except SQLAlchemyError as exc:
+            except (SQLAlchemyError, OSError) as exc:
                 self._log_db_error("create_payment", exc)
                 raise
 
@@ -323,7 +323,7 @@ class PaymentService:
                         ).value
                         locked_payment.failure_reason = "gateway_timeout"
                         locked_payment.updated_at = datetime.now(timezone.utc)
-                except SQLAlchemyError as exc:
+                except (SQLAlchemyError, OSError) as exc:
                     self._log_db_error("payment_timeout_update", exc)
                     raise
 
@@ -386,7 +386,7 @@ class PaymentService:
                         locked_payment.updated_at = datetime.now(timezone.utc)
 
                     response_body = self._serialize_payment(locked_payment, refunded_amount_minor=0)
-            except SQLAlchemyError as exc:
+            except (SQLAlchemyError, OSError) as exc:
                 self._log_db_error("payment_finalize", exc)
                 raise
 
@@ -463,7 +463,7 @@ class PaymentService:
                     created_at=payment.created_at,
                     updated_at=payment.updated_at,
                 )
-        except SQLAlchemyError as exc:
+        except (SQLAlchemyError, OSError) as exc:
             self._log_db_error("get_payment", exc)
             raise
 
@@ -662,7 +662,7 @@ class PaymentService:
                     )
             except (PaymentNotFoundError, InvalidStateTransitionError, RefundAmountExceededError):
                 raise
-            except SQLAlchemyError as exc:
+            except (SQLAlchemyError, OSError) as exc:
                 self._log_db_error("create_refund", exc)
                 raise
 

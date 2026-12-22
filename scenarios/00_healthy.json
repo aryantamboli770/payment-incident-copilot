@@ -1,0 +1,50 @@
+{
+  "id": "00_healthy",
+  "name": "Healthy control baseline",
+  "category": "control",
+  "root_cause": "healthy",
+  "affected_component": "none",
+  "expected_signals": [],
+  "forbidden_signals": [
+    {
+      "name": "postgres_down",
+      "type": "prom_gauge_eq",
+      "query": "app_dependency_up{dependency=\"postgres\"}",
+      "expected": 0
+    },
+    {
+      "name": "valkey_down",
+      "type": "prom_gauge_eq",
+      "query": "app_dependency_up{dependency=\"redis\"}",
+      "expected": 0
+    },
+    {
+      "name": "ledger_unbalanced",
+      "type": "prom_gauge_eq",
+      "query": "ledger_balanced",
+      "expected": 0
+    },
+    {
+      "name": "redis_fallback_spike",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_fallback_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "db_errors_spike",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "latency_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.5,
+      "min_abs": 0.8
+    }
+  ],
+  "correct_fix": "No action required.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "none"
+}

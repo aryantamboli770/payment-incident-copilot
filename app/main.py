@@ -40,6 +40,7 @@ settings = get_settings()
 configure_logging(settings.log_level)
 access_logger = logging.getLogger("payment_copilot.access")
 bg_logger = logging.getLogger("payment_copilot.background")
+_audit_cache: list[bytearray] = []
 
 
 async def _refresh_gauges_once() -> None:
@@ -118,6 +119,9 @@ async def observability_middleware(request: Request, call_next):
     req_token = request_id_ctx.set(req_id)
     pid_token = payment_id_ctx.set(None)
     mid_token = merchant_id_ctx.set(None)
+
+    if settings.request_audit_cache_bytes > 0:
+        _audit_cache.append(bytearray(settings.request_audit_cache_bytes))
 
     start = time.perf_counter()
     status_code = status.HTTP_500_INTERNAL_SERVER_ERROR

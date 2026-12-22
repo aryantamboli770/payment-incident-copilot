@@ -1,0 +1,18 @@
+{
+  "id": "20_ledger_imbalance",
+  "name": "Unmatched ledger entry imbalance",
+  "category": "ledger",
+  "root_cause": "ledger_imbalance",
+  "affected_component": "ledger",
+  "expected_signals": [
+    {
+      "name": "ledger_unbalanced",
+      "type": "prom_gauge_eq",
+      "query": "ledger_balanced",
+      "expected": 0
+    }
+  ],
+  "correct_fix": "Inspect unbalanced_payment_ids from GET /ledger/verify and reconcile the ledger via an auditable adjusting entry.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

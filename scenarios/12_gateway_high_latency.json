@@ -1,0 +1,26 @@
+{
+  "id": "12_gateway_high_latency",
+  "name": "Upstream gateway high latency",
+  "category": "gateway",
+  "root_cause": "gateway_high_latency",
+  "affected_component": "gateway",
+  "expected_signals": [
+    {
+      "name": "gateway_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(gateway_call_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    },
+    {
+      "name": "http_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    }
+  ],
+  "correct_fix": "Investigate upstream gateway latency and restore normal GATEWAY_LATENCY_MS configuration or failover.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}
