@@ -1,0 +1,24 @@
+{
+  "id": "04_db_pool_exhaustion",
+  "name": "SQLAlchemy connection pool exhaustion",
+  "category": "postgres",
+  "root_cause": "db_pool_exhaustion",
+  "affected_component": "app",
+  "expected_signals": [
+    {
+      "name": "db_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "http_5xx_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=~\"5..\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Increase DB_POOL_SIZE/DB_MAX_OVERFLOW and reduce database query latency.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

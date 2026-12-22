@@ -1,0 +1,11 @@
+services:
+  postgres:
+    volumes: !override
+      - type: tmpfs
+        target: /var/lib/postgresql/data
+        tmpfs:
+          size: 268435456
+      - type: bind
+        source: ./db/init.sql
+        target: /docker-entrypoint-initdb.d/init.sql
+        read_only: true

@@ -25,23 +25,108 @@
       "expected": 0
     },
     {
-      "name": "redis_fallback_spike",
-      "type": "prom_delta_vs_baseline",
-      "query": "sum(rate(redis_fallback_total[1m])) or vector(0)",
-      "min_delta": 0.1
-    },
-    {
-      "name": "db_errors_spike",
+      "name": "db_errors_rate_up",
       "type": "prom_delta_vs_baseline",
       "query": "sum(rate(db_errors_total[1m])) or vector(0)",
       "min_delta": 0.1
     },
     {
-      "name": "latency_p99_spike",
+      "name": "http_5xx_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=~\"5..\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "http_504_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=\"504\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "http_429_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=\"429\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "redis_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_errors_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "redis_fallback_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_fallback_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "rate_limited_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(rate_limited_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "idempotency_replays_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(idempotency_replays_total[1m])) or vector(0)",
+      "min_delta": 1.0
+    },
+    {
+      "name": "payments_timeout_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"timeout\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "payments_failed_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"failed\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "payments_declined_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"declined\"}[1m])) or vector(0)",
+      "min_delta": 1.0
+    },
+    {
+      "name": "db_pool_in_use_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "db_pool_in_use",
+      "min_delta": 2.0
+    },
+    {
+      "name": "gateway_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(gateway_call_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    },
+    {
+      "name": "http_p99_spike",
       "type": "prom_ratio_vs_baseline",
       "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
-      "min_ratio": 2.5,
-      "min_abs": 0.8
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    },
+    {
+      "name": "postgres_container_exited",
+      "type": "container_state",
+      "service": "postgres",
+      "expected_status": "exited"
+    },
+    {
+      "name": "valkey_container_exited",
+      "type": "container_state",
+      "service": "valkey",
+      "expected_status": "exited"
+    },
+    {
+      "name": "docker_event_oom",
+      "type": "docker_event",
+      "service": "app",
+      "event": "oom"
     }
   ],
   "correct_fix": "No action required.",

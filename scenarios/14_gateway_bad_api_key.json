@@ -1,0 +1,18 @@
+{
+  "id": "14_gateway_bad_api_key",
+  "name": "Invalid upstream gateway API key",
+  "category": "gateway",
+  "root_cause": "gateway_bad_api_key",
+  "affected_component": "gateway",
+  "expected_signals": [
+    {
+      "name": "payments_failed_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"failed\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Rotate/restore the valid GATEWAY_API_KEY configuration and recreate app.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

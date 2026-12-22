@@ -1,0 +1,25 @@
+{
+  "id": "03_table_lock",
+  "name": "Payments table ACCESS EXCLUSIVE lock",
+  "category": "postgres",
+  "root_cause": "postgres_table_lock",
+  "affected_component": "postgres",
+  "expected_signals": [
+    {
+      "name": "http_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    },
+    {
+      "name": "db_pool_in_use_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "db_pool_in_use",
+      "min_delta": 2.0
+    }
+  ],
+  "correct_fix": "Identify and terminate the blocking session holding the lock on payments.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

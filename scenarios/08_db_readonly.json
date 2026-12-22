@@ -1,0 +1,24 @@
+{
+  "id": "08_db_readonly",
+  "name": "PostgreSQL database set read-only",
+  "category": "postgres",
+  "root_cause": "db_readonly",
+  "affected_component": "postgres",
+  "expected_signals": [
+    {
+      "name": "db_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "http_5xx_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=~\"5..\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Disable default_transaction_read_only on payment_copilot and recycle existing DB connections.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

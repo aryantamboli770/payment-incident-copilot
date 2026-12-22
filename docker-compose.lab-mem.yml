@@ -1,0 +1,4 @@
+services:
+  app:
+    mem_limit: 128m
+    restart: on-failure

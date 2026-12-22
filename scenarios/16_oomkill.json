@@ -1,0 +1,18 @@
+{
+  "id": "16_oomkill",
+  "name": "App container OOMKilled under memory pressure",
+  "category": "app",
+  "root_cause": "app_oomkill",
+  "affected_component": "app",
+  "expected_signals": [
+    {
+      "name": "docker_event_oom",
+      "type": "docker_event",
+      "service": "app",
+      "event": "oom"
+    }
+  ],
+  "correct_fix": "Identify and fix memory growth in app, or adjust memory limits and restart policy.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

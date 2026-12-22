@@ -1,0 +1,24 @@
+{
+  "id": "19_rate_limit_too_low",
+  "name": "Per-merchant rate limit configured too low",
+  "category": "app",
+  "root_cause": "rate_limit_too_low",
+  "affected_component": "app",
+  "expected_signals": [
+    {
+      "name": "rate_limited_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(rate_limited_total[1m])) or vector(0)",
+      "min_delta": 1.0
+    },
+    {
+      "name": "http_429_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=\"429\"}[1m])) or vector(0)",
+      "min_delta": 1.0
+    }
+  ],
+  "correct_fix": "Raise RATE_LIMIT_REQUESTS_PER_MINUTE to match expected merchant traffic and recreate app.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}

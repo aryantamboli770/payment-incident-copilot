@@ -1,0 +1,24 @@
+{
+  "id": "11_valkey_maxmemory",
+  "name": "Valkey maxmemory reached with noeviction",
+  "category": "valkey",
+  "root_cause": "valkey_maxmemory",
+  "affected_component": "valkey",
+  "expected_signals": [
+    {
+      "name": "redis_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_errors_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "redis_fallback_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(redis_fallback_total[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Increase Valkey maxmemory limit, expire stale keys, or change eviction policy.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}

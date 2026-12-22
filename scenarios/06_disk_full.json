@@ -1,0 +1,24 @@
+{
+  "id": "06_disk_full",
+  "name": "PostgreSQL data volume full",
+  "category": "postgres",
+  "root_cause": "postgres_disk_full",
+  "affected_component": "postgres",
+  "expected_signals": [
+    {
+      "name": "db_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "http_5xx_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=~\"5..\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Free space on the PostgreSQL data volume or expand disk capacity.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

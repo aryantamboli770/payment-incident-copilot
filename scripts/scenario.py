@@ -19,17 +19,15 @@ RUNS_DIR = ROOT_DIR / "runs"
 TRAFFIC_SCRIPT = ROOT_DIR / "scripts" / "traffic.py"
 
 COMPOSE_PROJECT = "payment_lab"
-COMPOSE_BASE = [
-    "docker",
-    "compose",
-    "-p",
-    COMPOSE_PROJECT,
-    "-f",
+DEFAULT_COMPOSE_FILES = [
     str(ROOT_DIR / "docker-compose.yml"),
-    "-f",
     str(ROOT_DIR / "docker-compose.lab.yml"),
 ]
+TMPFS_COMPOSE_FILE = str(ROOT_DIR / "docker-compose.lab-tmpfs.yml")
+MEM_COMPOSE_FILE = str(ROOT_DIR / "docker-compose.lab-mem.yml")
+CPU_COMPOSE_FILE = str(ROOT_DIR / "docker-compose.lab-cpu.yml")
 
+NETPROXY_API = "http://localhost:8474"
 PROM_URL = "http://localhost:9090"
 APP_URL = "http://localhost:8000"
 
@@ -58,6 +56,13 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def compose_base(extra_files: Optional[List[str]] = None) -> List[str]:
+    cmd = ["docker", "compose", "-p", COMPOSE_PROJECT]
+    for f in DEFAULT_COMPOSE_FILES + (extra_files or []):
+        cmd.extend(["-f", f])
+    return cmd
+
+
 def run_cmd(
     args: List[str],
     *,
@@ -80,10 +85,11 @@ def run_cmd(
 
 def compose(
     *extra: str,
+    extra_files: Optional[List[str]] = None,
     env: Optional[Dict[str, str]] = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
-    return run_cmd(COMPOSE_BASE + list(extra), env=env, check=check)
+    return run_cmd(compose_base(extra_files) + list(extra), env=env, check=check)
 
 
 def load_scenarios() -> Dict[str, Dict[str, Any]]:
@@ -96,10 +102,7 @@ def load_scenarios() -> Dict[str, Dict[str, Any]]:
 
 def stop_dev_stack_if_running() -> None:
     """Stop the default dev compose project (without deleting volumes) to avoid port clashes."""
-    run_cmd(
-        ["docker", "compose", "-p", "payment_copilot", "stop"],
-        check=False,
-    )
+    run_cmd(["docker", "compose", "-p", "payment_copilot", "stop"], check=False)
 
 
 def wait_for_app_healthy(timeout_s: float = 45.0) -> None:
@@ -142,11 +145,43 @@ def wait_for_prometheus_ready(timeout_s: float = 30.0) -> None:
     raise RuntimeError("prometheus did not become healthy in time")
 
 
-def reset_stack() -> None:
+def add_latency_toxic(proxy_name: str, latency_ms: int) -> None:
+    with httpx.Client(timeout=5.0) as client:
+        r = client.post(
+            f"{NETPROXY_API}/proxies/{proxy_name}/toxics",
+            json={
+                "name": "latency_down",
+                "type": "latency",
+                "stream": "downstream",
+                "attributes": {"latency": latency_ms, "jitter": 10},
+            },
+        )
+        r.raise_for_status()
+
+
+def clear_toxics(proxy_name: str) -> None:
+    with httpx.Client(timeout=3.0) as client:
+        try:
+            client.delete(f"{NETPROXY_API}/proxies/{proxy_name}/toxics/latency_down")
+        except Exception:
+            pass
+
+
+def reset_stack(extra_files: Optional[List[str]] = None) -> None:
     """Reset the payment_lab stack to a clean healthy state."""
     stop_dev_stack_if_running()
-    compose("down", "-v", "--remove-orphans", check=False)
-    compose("up", "-d", "--build", "postgres", "valkey", "netproxy", "app", "prometheus")
+    compose("down", "-v", "--remove-orphans", extra_files=extra_files, check=False)
+    compose(
+        "up",
+        "-d",
+        "--build",
+        "postgres",
+        "valkey",
+        "netproxy",
+        "app",
+        "prometheus",
+        extra_files=extra_files,
+    )
     wait_for_app_healthy(timeout_s=60.0)
     wait_for_prometheus_ready(timeout_s=45.0)
 
@@ -182,8 +217,8 @@ def collect_prom_snapshot() -> Dict[str, Any]:
     return out
 
 
-def collect_container_status() -> Dict[str, Any]:
-    ps_res = compose("ps", "-a", "--format", "json", check=False)
+def collect_container_status(extra_files: Optional[List[str]] = None) -> Dict[str, Any]:
+    ps_res = compose("ps", "-a", "--format", "json", extra_files=extra_files, check=False)
     containers: Dict[str, Any] = {}
     for line in ps_res.stdout.splitlines():
         line = line.strip()
@@ -214,8 +249,8 @@ def collect_container_status() -> Dict[str, Any]:
     return containers
 
 
-def collect_app_logs() -> str:
-    res = compose("logs", "--no-log-prefix", "app", check=False)
+def collect_app_logs(extra_files: Optional[List[str]] = None) -> str:
+    res = compose("logs", "--no-log-prefix", "app", extra_files=extra_files, check=False)
     return res.stdout
 
 
@@ -258,6 +293,21 @@ def stop_events_listener(proc: Optional[subprocess.Popen]) -> None:
             fh.close()
 
 
+def read_events(events_path: Path) -> List[Dict[str, Any]]:
+    if not events_path.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    for line in events_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
 def start_traffic_proc(extra_args: Optional[List[str]] = None) -> subprocess.Popen:
     cmd = [
         sys.executable,
@@ -292,18 +342,163 @@ def stop_proc(proc: Optional[subprocess.Popen]) -> None:
             proc.kill()
 
 
-def apply_scenario(scenario_id: str) -> None:
+def reset_extra_files(scenario_id: str) -> List[str]:
+    # Only tmpfs mount for Postgres data dir must exist before baseline boot.
+    if scenario_id == "06_disk_full":
+        return [TMPFS_COMPOSE_FILE]
+    return []
+
+
+def injection_extra_files(scenario_id: str) -> List[str]:
+    if scenario_id == "06_disk_full":
+        return [TMPFS_COMPOSE_FILE]
+    if scenario_id == "16_oomkill":
+        return [MEM_COMPOSE_FILE]
+    if scenario_id == "17_cpu_starvation":
+        return [CPU_COMPOSE_FILE]
+    return []
+
+
+def apply_scenario(
+    scenario_id: str,
+    traffic_proc: Optional[subprocess.Popen],
+    bg_procs: List[subprocess.Popen],
+) -> Optional[subprocess.Popen]:
     """Apply scenario change and recreate app identically in every scenario."""
     app_env: Dict[str, str] = {}
+    extra_files = injection_extra_files(scenario_id)
+    new_traffic_proc = traffic_proc
 
     if scenario_id == "00_healthy":
         pass
     elif scenario_id == "01_postgres_stopped":
-        compose("stop", "postgres")
+        compose("stop", "postgres", extra_files=extra_files)
+    elif scenario_id == "02_postgres_latency":
+        add_latency_toxic("postgres", 80)
+    elif scenario_id == "03_table_lock":
+        lock_proc = subprocess.Popen(
+            compose_base(extra_files)
+            + [
+                "exec",
+                "-T",
+                "postgres",
+                "psql",
+                "-U",
+                "payment_user",
+                "-d",
+                "payment_copilot",
+                "-c",
+                "BEGIN; LOCK TABLE payments IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(75); COMMIT;",
+            ],
+            cwd=str(ROOT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        bg_procs.append(lock_proc)
+    elif scenario_id == "04_db_pool_exhaustion":
+        add_latency_toxic("postgres", 250)
+        app_env["DB_POOL_SIZE"] = "1"
+        app_env["DB_MAX_OVERFLOW"] = "0"
+        app_env["DB_POOL_TIMEOUT"] = "1"
+    elif scenario_id == "05_wrong_db_password":
+        app_env["LAB_DATABASE_URL"] = "postgresql+asyncpg://payment_user:wrong_pass@netproxy:15432/payment_copilot"
+    elif scenario_id == "06_disk_full":
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "sh",
+            "-c",
+            "dd if=/dev/zero of=/var/lib/postgresql/data/.fill bs=1M count=250 2>/dev/null || true",
+            extra_files=extra_files,
+            check=False,
+        )
+    elif scenario_id == "07_schema_drift":
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "payment_user",
+            "-d",
+            "payment_copilot",
+            "-c",
+            "ALTER TABLE payments RENAME COLUMN request_hash TO request_digest;",
+            extra_files=extra_files,
+        )
+    elif scenario_id == "08_db_readonly":
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "payment_user",
+            "-d",
+            "payment_copilot",
+            "-c",
+            "ALTER DATABASE payment_copilot SET default_transaction_read_only = on;",
+            extra_files=extra_files,
+        )
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-U",
+            "payment_user",
+            "-d",
+            "payment_copilot",
+            "-c",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'payment_copilot' AND pid <> pg_backend_pid();",
+            extra_files=extra_files,
+            check=False,
+        )
     elif scenario_id == "09_valkey_stopped":
-        compose("stop", "valkey")
+        compose("stop", "valkey", extra_files=extra_files)
+    elif scenario_id == "10_valkey_latency":
+        add_latency_toxic("valkey", 150)
+    elif scenario_id == "11_valkey_maxmemory":
+        compose("exec", "-T", "valkey", "valkey-cli", "CONFIG", "SET", "maxmemory", "1mb", extra_files=extra_files)
+        compose(
+            "exec",
+            "-T",
+            "valkey",
+            "valkey-cli",
+            "CONFIG",
+            "SET",
+            "maxmemory-policy",
+            "noeviction",
+            extra_files=extra_files,
+        )
+        fill_sh = (
+            "val=$(printf '%0.sX' $(seq 1 16384)); "
+            "i=0; while [ $i -lt 200 ]; do "
+            "valkey-cli SET fill:$i \"$val\" >/dev/null 2>&1 || break; "
+            "i=$((i+1)); done"
+        )
+        compose("exec", "-T", "valkey", "sh", "-c", fill_sh, extra_files=extra_files, check=False)
     elif scenario_id == "12_gateway_high_latency":
         app_env["GATEWAY_LATENCY_MS"] = "800"
+    elif scenario_id == "13_gateway_timeout_spike":
+        stop_proc(traffic_proc)
+        new_traffic_proc = start_traffic_proc(["--timeout-ratio", "0.5"])
+    elif scenario_id == "14_gateway_bad_api_key":
+        app_env["GATEWAY_EXPECTED_API_KEY"] = "expected_key_01"
+        app_env["GATEWAY_API_KEY"] = "wrong_key_01"
+    elif scenario_id == "15_gateway_decline_spike":
+        stop_proc(traffic_proc)
+        new_traffic_proc = start_traffic_proc(["--decline-ratio", "0.6"])
+    elif scenario_id == "16_oomkill":
+        app_env["REQUEST_AUDIT_CACHE_BYTES"] = "4194304"
+    elif scenario_id == "17_cpu_starvation":
+        pass
+    elif scenario_id == "18_retry_storm":
+        stop_proc(traffic_proc)
+        new_traffic_proc = start_traffic_proc(["--replay-ratio", "0.8"])
+    elif scenario_id == "19_rate_limit_too_low":
+        app_env["RATE_LIMIT_REQUESTS_PER_MINUTE"] = "5"
     elif scenario_id == "20_ledger_imbalance":
         sql = (
             "INSERT INTO ledger_entries (payment_id, refund_id, account_id, direction, amount_minor) "
@@ -321,13 +516,23 @@ def apply_scenario(scenario_id: str) -> None:
             "payment_copilot",
             "-c",
             sql,
+            extra_files=extra_files,
         )
     else:
-        raise ValueError(f"Scenario not yet implemented: {scenario_id}")
+        raise ValueError(f"Unknown scenario: {scenario_id}")
 
     # Always recreate app identically so container restarts are not a giveaway.
-    compose("up", "-d", "--force-recreate", "--no-deps", "app", env=app_env)
+    compose(
+        "up",
+        "-d",
+        "--force-recreate",
+        "--no-deps",
+        "app",
+        extra_files=extra_files,
+        env=app_env,
+    )
     wait_for_app_reachable(timeout_s=25.0)
+    return new_traffic_proc
 
 
 def evaluate_signal(
@@ -337,6 +542,7 @@ def evaluate_signal(
     observe_values: Dict[str, Optional[float]],
     baseline_containers: Dict[str, Any],
     observe_containers: Dict[str, Any],
+    events: List[Dict[str, Any]],
 ) -> Tuple[bool, str]:
     sig_type = sig["type"]
     name = sig["name"]
@@ -378,6 +584,18 @@ def evaluate_signal(
         triggered = (o_status == expected_status) and (b_status != expected_status)
         return triggered, f"service={service} baseline={b_status} observe={o_status} expected={expected_status}"
 
+    if sig_type == "docker_event":
+        service = sig["service"]
+        event_name = sig["event"]
+        matches = [
+            e
+            for e in events
+            if (e.get("Action") == event_name or e.get("status") == event_name)
+            and (e.get("Actor", {}).get("Attributes", {}).get("com.docker.compose.service") == service)
+        ]
+        triggered = len(matches) >= 1
+        return triggered, f"service={service} event={event_name} count={len(matches)}"
+
     return False, f"unknown signal type: {sig_type}"
 
 
@@ -386,10 +604,13 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = RUNS_DIR / scenario_id / timestamp
     out_dir.mkdir(parents=True, exist_ok=True)
+    base_extra_files = reset_extra_files(scenario_id)
+    inj_extra_files = injection_extra_files(scenario_id)
 
     print(f"=== Running {scenario_id} -> {out_dir} ===", flush=True)
     events_proc: Optional[subprocess.Popen] = None
     traffic_proc: Optional[subprocess.Popen] = None
+    bg_procs: List[subprocess.Popen] = []
 
     start_time = utc_now_iso()
     injection_time: Optional[str] = None
@@ -399,18 +620,18 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
     prom_signals = [s for s in all_signals if s["type"].startswith("prom_")]
 
     try:
-        reset_stack()
-        events_proc = start_events_listener(out_dir / "events.jsonl")
+        reset_stack(extra_files=base_extra_files)
+        events_path = out_dir / "events.jsonl"
+        events_proc = start_events_listener(events_path)
         traffic_proc = start_traffic_proc()
 
         print(f"[{scenario_id}] Baseline {BASELINE_SECONDS}s...", flush=True)
         time.sleep(BASELINE_SECONDS)
 
-        # Save baseline evidence BEFORE recreating app.
         baseline_prom = collect_prom_snapshot()
         baseline_signal_vals = {s["name"]: query_prom_scalar(s["query"]) for s in prom_signals}
-        baseline_containers = collect_container_status()
-        baseline_logs = collect_app_logs()
+        baseline_containers = collect_container_status(extra_files=base_extra_files)
+        baseline_logs = collect_app_logs(extra_files=base_extra_files)
         (out_dir / "baseline_prometheus.json").write_text(
             json.dumps(baseline_prom, indent=2), encoding="utf-8"
         )
@@ -421,18 +642,21 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
 
         injection_time = utc_now_iso()
         print(f"[{scenario_id}] Applying scenario + recreating app...", flush=True)
-        apply_scenario(scenario_id)
+        traffic_proc = apply_scenario(scenario_id, traffic_proc, bg_procs)
 
         print(f"[{scenario_id}] Observe {OBSERVE_SECONDS}s...", flush=True)
         time.sleep(OBSERVE_SECONDS)
 
         end_time = utc_now_iso()
 
-        # Collect observe evidence BEFORE any container removal or reset.
         observe_prom = collect_prom_snapshot()
         observe_signal_vals = {s["name"]: query_prom_scalar(s["query"]) for s in prom_signals}
-        observe_containers = collect_container_status()
-        observe_logs = collect_app_logs()
+        observe_containers = collect_container_status(extra_files=inj_extra_files)
+        observe_logs = collect_app_logs(extra_files=inj_extra_files)
+        stop_events_listener(events_proc)
+        events_proc = None
+        events = read_events(events_path)
+
         (out_dir / "observe_prometheus.json").write_text(
             json.dumps(observe_prom, indent=2), encoding="utf-8"
         )
@@ -451,6 +675,7 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
                     observe_values=observe_signal_vals,
                     baseline_containers=baseline_containers,
                     observe_containers=observe_containers,
+                    events=events,
                 )
                 ok = not triggered
                 if not ok:
@@ -467,6 +692,7 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
                     observe_values=observe_signal_vals,
                     baseline_containers=baseline_containers,
                     observe_containers=observe_containers,
+                    events=events,
                 )
                 ok = triggered
                 if not ok:
@@ -486,19 +712,20 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
             "signals": signal_results,
         }
         (out_dir / "run.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        print(
-            f"[{scenario_id}] RESULT: {'PASS' if passed else 'FAIL'}",
-            flush=True,
-        )
+        print(f"[{scenario_id}] RESULT: {'PASS' if passed else 'FAIL'}", flush=True)
         for sr in signal_results:
             print(f"  - {sr['name']} ({sr['kind']}): ok={sr['ok']} | {sr['detail']}", flush=True)
         return result
     finally:
         stop_proc(traffic_proc)
+        for bp in bg_procs:
+            stop_proc(bp)
         stop_events_listener(events_proc)
+        clear_toxics("postgres")
+        clear_toxics("valkey")
         print(f"[{scenario_id}] Resetting stack...", flush=True)
         try:
-            compose("down", "-v", "--remove-orphans", check=False)
+            compose("down", "-v", "--remove-orphans", extra_files=inj_extra_files, check=False)
         except Exception as exc:
             print(f"[{scenario_id}] Reset warning: {exc}", flush=True)
 
@@ -509,8 +736,8 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List available scenarios")
-    run_p = sub.add_parser("run", help="Run one or all scenarios")
-    run_p.add_argument("scenario_id", nargs="?", help="Scenario ID to run")
+    run_p = sub.add_parser("run", help="Run one, several, or all scenarios")
+    run_p.add_argument("scenario_ids", nargs="*", help="Scenario ID(s) to run")
     run_p.add_argument("--all", action="store_true", help="Run all defined scenarios")
     sub.add_parser("reset", help="Reset payment_lab stack to clean healthy state")
 
@@ -529,10 +756,14 @@ def main() -> None:
     if args.command == "run":
         if args.all:
             targets = list(scenarios.values())
-        elif args.scenario_id and args.scenario_id in scenarios:
-            targets = [scenarios[args.scenario_id]]
+        elif args.scenario_ids:
+            missing = [sid for sid in args.scenario_ids if sid not in scenarios]
+            if missing:
+                print(f"Unknown scenario ID(s): {', '.join(missing)}", file=sys.stderr)
+                sys.exit(2)
+            targets = [scenarios[sid] for sid in args.scenario_ids]
         else:
-            print("Provide a valid scenario ID or --all.", file=sys.stderr)
+            print("Provide scenario ID(s) or --all.", file=sys.stderr)
             sys.exit(2)
 
         def _handle_sigint(_sig: int, _frame: Any) -> None:

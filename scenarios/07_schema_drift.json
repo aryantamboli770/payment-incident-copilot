@@ -1,0 +1,24 @@
+{
+  "id": "07_schema_drift",
+  "name": "Renamed column in payments table",
+  "category": "postgres",
+  "root_cause": "schema_drift",
+  "affected_component": "postgres",
+  "expected_signals": [
+    {
+      "name": "db_errors_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(db_errors_total[1m])) or vector(0)",
+      "min_delta": 0.1
+    },
+    {
+      "name": "http_5xx_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=~\"5..\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Restore the expected payments.request_hash column or deploy a compatible migration.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

@@ -15,7 +15,7 @@ services:
 
   app:
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-payment_user}:${POSTGRES_PASSWORD:-payment_pass}@netproxy:15432/${POSTGRES_DB:-payment_copilot}
+      DATABASE_URL: ${LAB_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-payment_user}:${POSTGRES_PASSWORD:-payment_pass}@netproxy:15432/${POSTGRES_DB:-payment_copilot}}
       REDIS_URL: redis://netproxy:16379/0
       GATEWAY_LATENCY_MS: ${GATEWAY_LATENCY_MS:-20}
       GATEWAY_TIMEOUT_MS: ${GATEWAY_TIMEOUT_MS:-250}

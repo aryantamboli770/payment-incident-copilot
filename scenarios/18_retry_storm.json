@@ -1,0 +1,18 @@
+{
+  "id": "18_retry_storm",
+  "name": "Client retry storm on duplicate idempotency keys",
+  "category": "traffic",
+  "root_cause": "retry_storm",
+  "affected_component": "traffic",
+  "expected_signals": [
+    {
+      "name": "idempotency_replays_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(idempotency_replays_total[1m])) or vector(0)",
+      "min_delta": 1.0
+    }
+  ],
+  "correct_fix": "Verify upstream client backoff/retry behavior; idempotency prevents duplicate charges.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "medium"
+}

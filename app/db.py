@@ -1,9 +1,13 @@
 from collections.abc import AsyncGenerator
 
+import asyncpg
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
+
+DB_EXCEPTIONS = (SQLAlchemyError, OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 
 settings = get_settings()
 
@@ -34,5 +38,5 @@ async def check_postgres() -> bool:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         return True
-    except Exception:
+    except DB_EXCEPTIONS:
         return False

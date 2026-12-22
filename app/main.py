@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.config import get_settings
-from app.db import AsyncSessionFactory, check_postgres, engine
+from app.db import AsyncSessionFactory, DB_EXCEPTIONS, check_postgres, engine
 from app.logging_config import (
     configure_logging,
     log_event,
@@ -63,7 +63,7 @@ async def _refresh_gauges_once() -> None:
         LEDGER_BALANCED.set(1 if result.balanced else 0)
         LEDGER_DEBITS_MINOR.set(result.total_debits)
         LEDGER_CREDITS_MINOR.set(result.total_credits)
-    except Exception as exc:
+    except DB_EXCEPTIONS as exc:
         LEDGER_CHECK_ERRORS_TOTAL.inc()
         log_event(
             bg_logger,

@@ -1,0 +1,18 @@
+{
+  "id": "15_gateway_decline_spike",
+  "name": "Upstream gateway decline spike",
+  "category": "gateway",
+  "root_cause": "gateway_decline_spike",
+  "affected_component": "gateway",
+  "expected_signals": [
+    {
+      "name": "payments_declined_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"declined\"}[1m])) or vector(0)",
+      "min_delta": 1.0
+    }
+  ],
+  "correct_fix": "Investigate elevated card declines with the upstream gateway or issuing banks.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}

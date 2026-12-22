@@ -1,0 +1,24 @@
+{
+  "id": "13_gateway_timeout_spike",
+  "name": "Upstream gateway timeout spike",
+  "category": "gateway",
+  "root_cause": "gateway_timeout_spike",
+  "affected_component": "gateway",
+  "expected_signals": [
+    {
+      "name": "payments_timeout_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(payments_total{status=\"timeout\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    },
+    {
+      "name": "http_504_rate_up",
+      "type": "prom_delta_vs_baseline",
+      "query": "sum(rate(http_requests_total{status=\"504\"}[1m])) or vector(0)",
+      "min_delta": 0.5
+    }
+  ],
+  "correct_fix": "Investigate upstream gateway timeouts, verify network stability, or fail over to a backup processor.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "critical"
+}

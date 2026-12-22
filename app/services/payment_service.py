@@ -7,8 +7,10 @@ from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import DB_EXCEPTIONS
 
 from app.logging_config import log_event, merchant_id_ctx, payment_id_ctx
 from app.metrics import (
@@ -262,20 +264,24 @@ class PaymentService:
                     await self.session.flush()
                     payment_id = payment.id
             except IntegrityError:
-                async with self.session.begin():
-                    existing = (
-                        await self.session.execute(
-                            select(Payment).where(Payment.idempotency_key == idempotency_key)
+                try:
+                    async with self.session.begin():
+                        existing = (
+                            await self.session.execute(
+                                select(Payment).where(Payment.idempotency_key == idempotency_key)
+                            )
+                        ).scalar_one_or_none()
+                        if existing is None:
+                            raise
+                        return await self._replay_payment_from_db(
+                            existing=existing,
+                            idempotency_key=idempotency_key,
+                            request_hash=request_hash,
                         )
-                    ).scalar_one_or_none()
-                    if existing is None:
-                        raise
-                    return await self._replay_payment_from_db(
-                        existing=existing,
-                        idempotency_key=idempotency_key,
-                        request_hash=request_hash,
-                    )
-            except (SQLAlchemyError, OSError) as exc:
+                except DB_EXCEPTIONS as exc:
+                    self._log_db_error("create_payment_fallback", exc)
+                    raise
+            except DB_EXCEPTIONS as exc:
                 self._log_db_error("create_payment", exc)
                 raise
 
@@ -323,7 +329,7 @@ class PaymentService:
                         ).value
                         locked_payment.failure_reason = "gateway_timeout"
                         locked_payment.updated_at = datetime.now(timezone.utc)
-                except (SQLAlchemyError, OSError) as exc:
+                except DB_EXCEPTIONS as exc:
                     self._log_db_error("payment_timeout_update", exc)
                     raise
 
@@ -386,7 +392,7 @@ class PaymentService:
                         locked_payment.updated_at = datetime.now(timezone.utc)
 
                     response_body = self._serialize_payment(locked_payment, refunded_amount_minor=0)
-            except (SQLAlchemyError, OSError) as exc:
+            except DB_EXCEPTIONS as exc:
                 self._log_db_error("payment_finalize", exc)
                 raise
 
@@ -463,7 +469,7 @@ class PaymentService:
                     created_at=payment.created_at,
                     updated_at=payment.updated_at,
                 )
-        except (SQLAlchemyError, OSError) as exc:
+        except DB_EXCEPTIONS as exc:
             self._log_db_error("get_payment", exc)
             raise
 
@@ -645,24 +651,28 @@ class PaymentService:
                     )
                     response_body = self._serialize_refund(refund, payment_status=payment.status)
             except IntegrityError:
-                async with self.session.begin():
-                    existing_refund = (
-                        await self.session.execute(
-                            select(Refund).where(Refund.idempotency_key == idempotency_key)
+                try:
+                    async with self.session.begin():
+                        existing_refund = (
+                            await self.session.execute(
+                                select(Refund).where(Refund.idempotency_key == idempotency_key)
+                            )
+                        ).scalar_one_or_none()
+                        if existing_refund is None:
+                            raise
+                        return await self._replay_refund_from_db(
+                            existing_refund=existing_refund,
+                            payment_id=payment_id,
+                            amount_minor=request.amount_minor,
+                            idempotency_key=idempotency_key,
+                            request_hash=request_hash,
                         )
-                    ).scalar_one_or_none()
-                    if existing_refund is None:
-                        raise
-                    return await self._replay_refund_from_db(
-                        existing_refund=existing_refund,
-                        payment_id=payment_id,
-                        amount_minor=request.amount_minor,
-                        idempotency_key=idempotency_key,
-                        request_hash=request_hash,
-                    )
+                except DB_EXCEPTIONS as exc:
+                    self._log_db_error("create_refund_fallback", exc)
+                    raise
             except (PaymentNotFoundError, InvalidStateTransitionError, RefundAmountExceededError):
                 raise
-            except (SQLAlchemyError, OSError) as exc:
+            except DB_EXCEPTIONS as exc:
                 self._log_db_error("create_refund", exc)
                 raise
 

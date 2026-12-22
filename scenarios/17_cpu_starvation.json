@@ -1,0 +1,19 @@
+{
+  "id": "17_cpu_starvation",
+  "name": "App container CPU starvation",
+  "category": "app",
+  "root_cause": "app_cpu_starvation",
+  "affected_component": "app",
+  "expected_signals": [
+    {
+      "name": "http_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    }
+  ],
+  "correct_fix": "Increase CPU quota/limit for app or scale horizontally.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}

@@ -1,0 +1,19 @@
+{
+  "id": "10_valkey_latency",
+  "name": "Valkey network latency",
+  "category": "valkey",
+  "root_cause": "valkey_latency",
+  "affected_component": "valkey",
+  "expected_signals": [
+    {
+      "name": "http_p99_spike",
+      "type": "prom_ratio_vs_baseline",
+      "query": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))",
+      "min_ratio": 2.0,
+      "min_abs": 0.6
+    }
+  ],
+  "correct_fix": "Investigate network latency between app and Valkey and remove link degradation.",
+  "safe_remediation_action": "none, escalate",
+  "severity": "high"
+}
