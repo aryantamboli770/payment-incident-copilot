@@ -1,7 +1,12 @@
 .venv/
+.venv-agent/
 .env
+.env.agent
 __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
 runs/
+incidents/
+
+.env.agent

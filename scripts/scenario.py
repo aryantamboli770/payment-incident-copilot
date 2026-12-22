@@ -167,6 +167,17 @@ def clear_toxics(proxy_name: str) -> None:
             pass
 
 
+def wait_for_baseline_metrics(timeout_s: float = 25.0) -> None:
+    """Wait until Prometheus has scraped enough HTTP latency samples for rate() to be non-empty."""
+    query = "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[1m])) by (le))"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        val = query_prom_scalar(query)
+        if val is not None:
+            return
+        time.sleep(1.0)
+
+
 def reset_stack(extra_files: Optional[List[str]] = None) -> None:
     """Reset the payment_lab stack to a clean healthy state."""
     stop_dev_stack_if_running()
@@ -569,12 +580,13 @@ def evaluate_signal(
         min_abs = float(sig.get("min_abs", 0.0))
         b_val = baseline_values.get(name)
         o_val = observe_values.get(name)
-        if o_val is None:
-            return False, f"baseline={b_val} observe=None"
-        b_base = b_val if (b_val is not None and b_val > 0.0) else 0.001
-        ratio = o_val / b_base
+        if b_val is None or o_val is None:
+            return False, f"missing baseline or observe value (baseline={b_val} observe={o_val})"
+        if b_val <= 0.0:
+            return False, f"invalid non-positive baseline value (baseline={b_val} observe={o_val})"
+        ratio = o_val / b_val
         triggered = (o_val >= min_abs) and (ratio >= min_ratio)
-        return triggered, f"baseline={b_val} observe={o_val:.4f} ratio={ratio:.2f} (min_ratio={min_ratio}, min_abs={min_abs})"
+        return triggered, f"baseline={b_val:.4f} observe={o_val:.4f} ratio={ratio:.2f} (min_ratio={min_ratio}, min_abs={min_abs})"
 
     if sig_type == "container_state":
         service = sig["service"]
@@ -599,7 +611,7 @@ def evaluate_signal(
     return False, f"unknown signal type: {sig_type}"
 
 
-def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
+def run_scenario(scenario: Dict[str, Any], *, hold: bool = False) -> Dict[str, Any]:
     scenario_id = scenario["id"]
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = RUNS_DIR / scenario_id / timestamp
@@ -627,6 +639,7 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
 
         print(f"[{scenario_id}] Baseline {BASELINE_SECONDS}s...", flush=True)
         time.sleep(BASELINE_SECONDS)
+        wait_for_baseline_metrics(timeout_s=25.0)
 
         baseline_prom = collect_prom_snapshot()
         baseline_signal_vals = {s["name"]: query_prom_scalar(s["query"]) for s in prom_signals}
@@ -644,8 +657,18 @@ def run_scenario(scenario: Dict[str, Any]) -> Dict[str, Any]:
         print(f"[{scenario_id}] Applying scenario + recreating app...", flush=True)
         traffic_proc = apply_scenario(scenario_id, traffic_proc, bg_procs)
 
-        print(f"[{scenario_id}] Observe {OBSERVE_SECONDS}s...", flush=True)
-        time.sleep(OBSERVE_SECONDS)
+        if hold:
+            print(
+                f"[{scenario_id}] HOLDING with traffic running — press Enter to collect evidence and reset...",
+                flush=True,
+            )
+            try:
+                input()
+            except EOFError:
+                pass
+        else:
+            print(f"[{scenario_id}] Observe {OBSERVE_SECONDS}s...", flush=True)
+            time.sleep(OBSERVE_SECONDS)
 
         end_time = utc_now_iso()
 
@@ -739,6 +762,7 @@ def main() -> None:
     run_p = sub.add_parser("run", help="Run one, several, or all scenarios")
     run_p.add_argument("scenario_ids", nargs="*", help="Scenario ID(s) to run")
     run_p.add_argument("--all", action="store_true", help="Run all defined scenarios")
+    run_p.add_argument("--hold", action="store_true", help="Hold after injection until Enter is pressed")
     sub.add_parser("reset", help="Reset payment_lab stack to clean healthy state")
 
     args = parser.parse_args()
@@ -773,7 +797,7 @@ def main() -> None:
 
         results: List[Dict[str, Any]] = []
         for s in targets:
-            results.append(run_scenario(s))
+            results.append(run_scenario(s, hold=args.hold))
 
         print("\n=== SUMMARY ===")
         for r in results:
