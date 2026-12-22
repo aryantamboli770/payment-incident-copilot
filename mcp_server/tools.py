@@ -61,6 +61,7 @@ _SK_KEY_RE = re.compile(r"\bsk_[0-9A-Za-z\-_]{10,}\b")
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|gemini[_-]?api[_-]?key)\s*([:=])\s*(['\"]?)([^\s\"',;}\)]+)\3"
 )
+_PROXY_NAME_RE = re.compile(r"(?i)\bnetproxy\b")
 
 READ_ONLY_LEDGER_SQL = """
 BEGIN TRANSACTION READ ONLY;
@@ -86,6 +87,36 @@ SELECT json_build_object(
             'total_amount_minor', COALESCE(SUM(amount_minor), 0)
         )
         FROM refunds
+    ),
+    'db_activity', (
+        SELECT json_build_object(
+            'connection_count', (
+                SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database()
+            ),
+            'sessions_by_state', COALESCE((
+                SELECT json_object_agg(st, cnt)
+                FROM (
+                    SELECT COALESCE(state, 'unknown') AS st, COUNT(*) AS cnt
+                    FROM pg_stat_activity
+                    WHERE datname = current_database()
+                    GROUP BY COALESCE(state, 'unknown')
+                ) s
+            ), '{}'::json),
+            'sessions_by_wait_event_type', COALESCE((
+                SELECT json_object_agg(wt, cnt)
+                FROM (
+                    SELECT wait_event_type AS wt, COUNT(*) AS cnt
+                    FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type IS NOT NULL
+                    GROUP BY wait_event_type
+                ) w
+            ), '{}'::json),
+            'oldest_transaction_age_seconds', (
+                SELECT COALESCE(ROUND(MAX(EXTRACT(EPOCH FROM (NOW() - xact_start)))::numeric, 2), 0)
+                FROM pg_stat_activity
+                WHERE datname = current_database() AND xact_start IS NOT NULL
+            )
+        )
     )
 );
 COMMIT;
@@ -93,7 +124,7 @@ COMMIT;
 
 
 def redact_text(text: str) -> str:
-    """Redact credentials, DSNs, API keys, and bearer tokens from text output."""
+    """Redact credentials, DSNs, API keys, bearer tokens, and internal proxy names."""
     if not text:
         return text
     out = _DSN_RE.sub(lambda m: f"{m.group(1)}://[REDACTED]", text)
@@ -101,6 +132,7 @@ def redact_text(text: str) -> str:
     out = _GOOGLE_KEY_RE.sub("[REDACTED_API_KEY]", out)
     out = _SK_KEY_RE.sub("[REDACTED_API_KEY]", out)
     out = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", out)
+    out = _PROXY_NAME_RE.sub("internal-host", out)
     return out
 
 
@@ -168,8 +200,10 @@ def query_logs(
     svc = (service or "").strip().lower()
     if svc not in ALLOWED_LOG_SERVICES:
         return {
-            "error": f"service '{svc}' is not allowed; permitted services: {sorted(ALLOWED_LOG_SERVICES)}",
-            "service": svc,
+            "error": redact_text(
+                f"service '{svc}' is not allowed; permitted services: {sorted(ALLOWED_LOG_SERVICES)}"
+            ),
+            "service": redact_text(svc),
         }
 
     since_m = max(1, min(60, int(since_minutes)))
@@ -215,6 +249,14 @@ def query_logs(
             obj = json.loads(ln)
         except json.JSONDecodeError:
             continue
+        # Drop noisy successful (2xx) /metrics and /health access lines; keep failing ones.
+        if obj.get("event") == "http_request" and obj.get("route") in ("/metrics", "/health"):
+            try:
+                st_code = int(obj.get("status", 0))
+            except (TypeError, ValueError):
+                st_code = 0
+            if 200 <= st_code < 300:
+                continue
         if level_filter and str(obj.get("level", "")).upper() != level_filter:
             continue
         if event_filter and obj.get("event") != event_filter:
@@ -375,7 +417,7 @@ def get_container_status(
 
         labels = (raw.get("Config") or {}).get("Labels") or {}
         service = labels.get("com.docker.compose.service", "unknown")
-        if service not in ("app", "postgres", "valkey", "prometheus", "netproxy"):
+        if service not in ("app", "postgres", "valkey", "prometheus"):
             continue
         state = raw.get("State") or {}
         health = (state.get("Health") or {}).get("Status")
@@ -428,6 +470,8 @@ def get_container_status(
                 ev_service = (
                     (ev.get("Actor") or {}).get("Attributes") or {}
                 ).get("com.docker.compose.service", "unknown")
+                if ev_service not in ("app", "postgres", "valkey", "prometheus"):
+                    continue
                 recent_events.append(
                     {
                         "time": ev.get("time"),

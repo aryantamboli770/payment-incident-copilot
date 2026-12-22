@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
+
+from langgraph.types import Command
+
+from agent.audit import AuditLogger
+from agent.executor import execute_action
+from agent.graph import DEFAULT_ALERT, MAX_TOOL_CALLS, build_agent_graph
+from agent.llm import LLMResponse
+from agent.taxonomy import ROOT_CAUSE_TAXONOMY
+
+
+class FakeLLM:
+    def __init__(self, responses: list[dict]) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def generate(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+        payload = self._responses[self.calls]
+        self.calls += 1
+        return LLMResponse(
+            text=json.dumps(payload),
+            prompt_tokens=100,
+            output_tokens=25,
+            total_tokens=125,
+        )
+
+
+def test_taxonomy_has_healthy_unknown_and_distractors():
+    assert "healthy" in ROOT_CAUSE_TAXONOMY
+    assert "unknown" in ROOT_CAUSE_TAXONOMY
+    assert "dns_resolution_failure" in ROOT_CAUSE_TAXONOMY
+    assert "tls_certificate_expired" in ROOT_CAUSE_TAXONOMY
+
+
+def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLogger(audit_path)
+    executed: list[tuple[str, bool]] = []
+
+    def fake_executor(action, *, approved, project):
+        executed.append((action, approved))
+        return {"action": action, "status": "rejected" if not approved else "succeeded", "executed": approved, "detail": "fake"}
+
+    llm = FakeLLM(
+        [
+            {
+                "hypothesis_root_cause": "postgres_stopped",
+                "reasoning": "postgres container exited",
+                "verify_tool": "query_logs",
+                "verify_args": {"service": "postgres", "since_minutes": 5, "limit": 10},
+            },
+            {
+                "summary": "PostgreSQL is stopped.",
+                "timeline": ["Detected postgres down", "Confirmed container exited"],
+                "root_cause": "postgres_stopped",
+                "evidence": ["postgres state=exited"],
+                "impact": "Payments returning 500",
+                "fix": "Start postgres container",
+                "confidence": "high",
+                "proposed_action": "start_postgres",
+            },
+        ]
+    )
+
+    graph = build_agent_graph(
+        llm=llm,
+        tool_runner=lambda name, args: {"ok": True, "tool": name},
+        audit=audit,
+        action_executor=fake_executor,
+    )
+    cfg = {"configurable": {"thread_id": "t-reject"}}
+    state = {
+        "incident_id": "inc-test-reject",
+        "alert": DEFAULT_ALERT,
+        "project": "payment_lab",
+        "tool_calls": 0,
+        "llm_calls": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "evidence_log": [],
+    }
+
+    graph.invoke(state, cfg)
+    snap = graph.get_state(cfg)
+    # Must be paused BEFORE any action executes.
+    assert snap.next
+    assert executed == []
+
+    final = graph.invoke(Command(resume="no"), cfg)
+    assert final["approval"] == "rejected"
+    assert final["approved"] is False
+    assert executed == [("start_postgres", False)]
+
+    audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+    types = [ln["type"] for ln in audit_lines]
+    assert "tool_call" in types
+    assert "proposal" in types
+    assert "approval" in types
+    assert "action_result" in types
+
+
+def test_agent_executes_only_after_yes_approval(tmp_path: Path):
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    executed: list[tuple[str, bool]] = []
+
+    def fake_executor(action, *, approved, project):
+        executed.append((action, approved))
+        return {"action": action, "status": "succeeded", "executed": True, "detail": "started"}
+
+    llm = FakeLLM(
+        [
+            {
+                "hypothesis_root_cause": "valkey_stopped",
+                "reasoning": "valkey down",
+                "verify_tool": "query_logs",
+                "verify_args": {"service": "valkey", "since_minutes": 5, "limit": 5},
+            },
+            {
+                "summary": "Valkey is stopped.",
+                "timeline": ["Detected valkey down"],
+                "root_cause": "valkey_stopped",
+                "evidence": ["valkey exited"],
+                "impact": "Falling back to Postgres",
+                "fix": "Start valkey",
+                "confidence": "high",
+                "proposed_action": "start_valkey",
+            },
+        ]
+    )
+
+    graph = build_agent_graph(
+        llm=llm,
+        tool_runner=lambda name, args: {"ok": True},
+        audit=audit,
+        action_executor=fake_executor,
+    )
+    cfg = {"configurable": {"thread_id": "t-approve"}}
+    graph.invoke(
+        {
+            "incident_id": "inc-test-approve",
+            "alert": DEFAULT_ALERT,
+            "project": "payment_lab",
+            "tool_calls": 0,
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "evidence_log": [],
+        },
+        cfg,
+    )
+    assert executed == []
+
+    final = graph.invoke(Command(resume="yes"), cfg)
+    assert final["approval"] == "approved"
+    assert executed == [("start_valkey", True)]
+
+
+def test_tool_call_cap_is_enforced(tmp_path: Path):
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLogger(audit_path)
+    calls = 0
+
+    def counting_tool(name, args):
+        nonlocal calls
+        calls += 1
+        return {"ok": True}
+
+    llm = FakeLLM(
+        [
+            {
+                "hypothesis_root_cause": "unknown",
+                "reasoning": "checking",
+                "verify_tool": "get_container_status",
+                "verify_args": {},
+            },
+            {
+                "summary": "Weak evidence.",
+                "timeline": [],
+                "root_cause": "not_in_taxonomy",
+                "evidence": [],
+                "impact": "Unknown",
+                "fix": "Escalate",
+                "confidence": "low",
+                "proposed_action": "drop_database",
+            },
+        ]
+    )
+    graph = build_agent_graph(
+        llm=llm,
+        tool_runner=counting_tool,
+        audit=audit,
+    )
+    cfg = {"configurable": {"thread_id": "t-cap"}}
+    final = graph.invoke(
+        {
+            "incident_id": "inc-test-cap",
+            "alert": DEFAULT_ALERT,
+            "project": "payment_lab",
+            "tool_calls": MAX_TOOL_CALLS - 1,
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "evidence_log": [],
+        },
+        cfg,
+    )
+    assert calls == 1
+    assert final["tool_calls"] == MAX_TOOL_CALLS
+    assert final["report"]["root_cause"] == "unknown"
+    assert final["proposed_action"] == "escalate"
+    assert final["action_result"]["status"] == "escalated"
+
+    audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert any(ln["type"] == "tool_call_blocked" for ln in audit_lines)
+
+
+def test_executor_uses_docker_start_never_compose_up():
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(args, 0, stdout="cid_pg\n", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="cid_pg\n", stderr="")
+
+    with patch("agent.executor.subprocess.run", side_effect=fake_run):
+        res = execute_action("start_postgres", approved=True, project="payment_lab")
+
+    assert res["status"] == "succeeded"
+    assert calls[1] == ["docker", "start", "cid_pg"]
+    assert all(c[:2] != ["docker", "compose"] for c in calls)
+
+
+def test_executor_blocks_unapproved_and_non_allowlisted():
+    with patch("agent.executor.subprocess.run") as mock_run:
+        r1 = execute_action("start_postgres", approved=False, project="payment_lab")
+        r2 = execute_action("restart_postgres", approved=True, project="payment_lab")
+    assert r1["status"] == "rejected"
+    assert r1["executed"] is False
+    assert r2["status"] == "escalated"
+    assert r2["executed"] is False
+    mock_run.assert_not_called()
