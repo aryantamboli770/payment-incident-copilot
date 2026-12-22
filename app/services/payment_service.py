@@ -1,0 +1,496 @@
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from fastapi.encoders import jsonable_encoder
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import Payment, Refund
+from app.schemas import (
+    PaymentCreateRequest,
+    PaymentResponse,
+    RefundCreateRequest,
+    RefundResponse,
+)
+from app.services import ledger_service
+from app.services.gateway import GatewayTimeoutError, PaymentGateway
+from app.services.idempotency import (
+    IdempotencyConflictError,
+    IdempotencyMismatchError,
+    IdempotencyService,
+    compute_request_hash,
+)
+from app.services.rate_limit import FixedWindowRateLimiter
+from app.services.state_machine import PaymentStatus, transition_payment
+
+
+class PaymentNotFoundError(Exception):
+    """Raised when a requested payment does not exist."""
+
+
+class RefundAmountExceededError(Exception):
+    """Raised when a refund exceeds the remaining refundable amount."""
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceResult:
+    status_code: int
+    body: dict[str, Any]
+    idempotent_replay: bool = False
+    payment_id: UUID | None = None
+
+
+class PaymentService:
+    """Core orchestration for payments and refunds."""
+
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        idempotency: IdempotencyService,
+        rate_limiter: FixedWindowRateLimiter,
+        gateway: PaymentGateway,
+    ) -> None:
+        self.session = session
+        self.idempotency = idempotency
+        self.rate_limiter = rate_limiter
+        self.gateway = gateway
+
+    async def _get_refunded_total(self, payment_id: UUID) -> int:
+        stmt = select(func.coalesce(func.sum(Refund.amount_minor), 0)).where(
+            Refund.payment_id == payment_id
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
+    def _serialize_payment(self, payment: Payment, refunded_amount_minor: int = 0) -> dict[str, Any]:
+        payload = PaymentResponse(
+            id=payment.id,
+            idempotency_key=payment.idempotency_key,
+            merchant_id=payment.merchant_id,
+            amount_minor=payment.amount_minor,
+            currency=payment.currency,
+            status=payment.status,
+            failure_reason=payment.failure_reason,
+            refunded_amount_minor=refunded_amount_minor,
+            created_at=payment.created_at,
+            updated_at=payment.updated_at,
+        )
+        return jsonable_encoder(payload)
+
+    def _serialize_refund(self, refund: Refund, payment_status: str) -> dict[str, Any]:
+        payload = RefundResponse(
+            id=refund.id,
+            payment_id=refund.payment_id,
+            idempotency_key=refund.idempotency_key,
+            amount_minor=refund.amount_minor,
+            status=refund.status,
+            payment_status=payment_status,
+            created_at=refund.created_at,
+        )
+        return jsonable_encoder(payload)
+
+    async def _replay_payment_from_db(
+        self,
+        *,
+        existing: Payment,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> ServiceResult:
+        if existing.request_hash != request_hash:
+            raise IdempotencyMismatchError("Idempotency-Key reused with a different request payload")
+
+        if existing.status in (PaymentStatus.CREATED, PaymentStatus.PROCESSING):
+            raise IdempotencyConflictError("A request with this Idempotency-Key is currently in progress")
+
+        if existing.status == PaymentStatus.FAILED and existing.failure_reason == "gateway_timeout":
+            status_code = 504
+            body: dict[str, Any] = {
+                "detail": "Gateway timeout",
+                "payment_id": str(existing.id),
+                "status": existing.status,
+            }
+        else:
+            status_code = 201
+            refunded_total = await self._get_refunded_total(existing.id)
+            body = self._serialize_payment(existing, refunded_amount_minor=refunded_total)
+
+        await self.idempotency.save_response(
+            scope="payment",
+            key=idempotency_key,
+            request_hash=request_hash,
+            status_code=status_code,
+            body=body,
+        )
+        return ServiceResult(
+            status_code=status_code,
+            body=body,
+            idempotent_replay=True,
+            payment_id=existing.id,
+        )
+
+    async def create_payment(
+        self,
+        *,
+        idempotency_key: str,
+        request: PaymentCreateRequest,
+    ) -> ServiceResult:
+        await self.rate_limiter.check_and_increment(request.merchant_id)
+
+        request_hash = compute_request_hash(request.model_dump())
+
+        cached = await self.idempotency.get_cached_response(
+            scope="payment",
+            key=idempotency_key,
+            request_hash=request_hash,
+        )
+        if cached is not None:
+            pid = cached.body.get("id") or cached.body.get("payment_id")
+            return ServiceResult(
+                status_code=cached.status_code,
+                body=cached.body,
+                idempotent_replay=True,
+                payment_id=UUID(pid) if pid else None,
+            )
+
+        lock_token, raced_cached = await self.idempotency.acquire_lock(
+            scope="payment",
+            key=idempotency_key,
+            request_hash=request_hash,
+        )
+        if raced_cached is not None:
+            pid = raced_cached.body.get("id") or raced_cached.body.get("payment_id")
+            return ServiceResult(
+                status_code=raced_cached.status_code,
+                body=raced_cached.body,
+                idempotent_replay=True,
+                payment_id=UUID(pid) if pid else None,
+            )
+
+        try:
+            payment_id: UUID | None = None
+            try:
+                async with self.session.begin():
+                    existing = (
+                        await self.session.execute(
+                            select(Payment).where(Payment.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing is not None:
+                        return await self._replay_payment_from_db(
+                            existing=existing,
+                            idempotency_key=idempotency_key,
+                            request_hash=request_hash,
+                        )
+
+                    processing_status = transition_payment(
+                        PaymentStatus.CREATED,
+                        PaymentStatus.PROCESSING,
+                    )
+                    payment = Payment(
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        merchant_id=request.merchant_id,
+                        amount_minor=request.amount_minor,
+                        currency=request.currency,
+                        status=processing_status.value,
+                    )
+                    self.session.add(payment)
+                    await self.session.flush()
+                    payment_id = payment.id
+            except IntegrityError:
+                # Concurrent insert won in Postgres when Redis was empty or unavailable.
+                async with self.session.begin():
+                    existing = (
+                        await self.session.execute(
+                            select(Payment).where(Payment.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing is None:
+                        raise
+                    return await self._replay_payment_from_db(
+                        existing=existing,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                    )
+
+            assert payment_id is not None
+
+            try:
+                gateway_result = await self.gateway.charge(
+                    payment_id=payment_id,
+                    merchant_id=request.merchant_id,
+                    amount_minor=request.amount_minor,
+                    currency=request.currency,
+                    payment_token=request.payment_token,
+                )
+            except GatewayTimeoutError:
+                async with self.session.begin():
+                    locked_payment = (
+                        await self.session.execute(
+                            select(Payment).where(Payment.id == payment_id).with_for_update()
+                        )
+                    ).scalar_one()
+                    locked_payment.status = transition_payment(
+                        locked_payment.status,
+                        PaymentStatus.FAILED,
+                    ).value
+                    locked_payment.failure_reason = "gateway_timeout"
+                    locked_payment.updated_at = datetime.now(timezone.utc)
+
+                timeout_body: dict[str, Any] = {
+                    "detail": "Gateway timeout",
+                    "payment_id": str(payment_id),
+                    "status": PaymentStatus.FAILED.value,
+                }
+                await self.idempotency.save_response(
+                    scope="payment",
+                    key=idempotency_key,
+                    request_hash=request_hash,
+                    status_code=504,
+                    body=timeout_body,
+                )
+                return ServiceResult(
+                    status_code=504,
+                    body=timeout_body,
+                    idempotent_replay=False,
+                    payment_id=payment_id,
+                )
+
+            async with self.session.begin():
+                locked_payment = (
+                    await self.session.execute(
+                        select(Payment).where(Payment.id == payment_id).with_for_update()
+                    )
+                ).scalar_one()
+                if gateway_result.approved:
+                    locked_payment.status = transition_payment(
+                        locked_payment.status,
+                        PaymentStatus.SUCCESS,
+                    ).value
+                    locked_payment.updated_at = datetime.now(timezone.utc)
+                    await ledger_service.record_payment_entries(
+                        self.session,
+                        payment_id=locked_payment.id,
+                        amount_minor=locked_payment.amount_minor,
+                    )
+                else:
+                    locked_payment.status = transition_payment(
+                        locked_payment.status,
+                        PaymentStatus.FAILED,
+                    ).value
+                    locked_payment.failure_reason = gateway_result.failure_reason
+                    locked_payment.updated_at = datetime.now(timezone.utc)
+
+                response_body = self._serialize_payment(locked_payment, refunded_amount_minor=0)
+
+            await self.idempotency.save_response(
+                scope="payment",
+                key=idempotency_key,
+                request_hash=request_hash,
+                status_code=201,
+                body=response_body,
+            )
+            return ServiceResult(
+                status_code=201,
+                body=response_body,
+                idempotent_replay=False,
+                payment_id=payment_id,
+            )
+        finally:
+            await self.idempotency.release_lock(
+                scope="payment",
+                key=idempotency_key,
+                token=lock_token,
+            )
+
+    async def get_payment(self, payment_id: UUID) -> PaymentResponse:
+        async with self.session.begin():
+            payment = (
+                await self.session.execute(select(Payment).where(Payment.id == payment_id))
+            ).scalar_one_or_none()
+            if payment is None:
+                raise PaymentNotFoundError(f"Payment {payment_id} not found")
+            refunded_total = await self._get_refunded_total(payment.id)
+            return PaymentResponse(
+                id=payment.id,
+                idempotency_key=payment.idempotency_key,
+                merchant_id=payment.merchant_id,
+                amount_minor=payment.amount_minor,
+                currency=payment.currency,
+                status=payment.status,
+                failure_reason=payment.failure_reason,
+                refunded_amount_minor=refunded_total,
+                created_at=payment.created_at,
+                updated_at=payment.updated_at,
+            )
+
+    async def _replay_refund_from_db(
+        self,
+        *,
+        existing_refund: Refund,
+        payment_id: UUID,
+        amount_minor: int,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> ServiceResult:
+        if existing_refund.payment_id != payment_id or existing_refund.amount_minor != amount_minor:
+            raise IdempotencyMismatchError("Idempotency-Key reused with a different refund payload")
+
+        parent_payment = (
+            await self.session.execute(select(Payment).where(Payment.id == existing_refund.payment_id))
+        ).scalar_one()
+        body = self._serialize_refund(existing_refund, payment_status=parent_payment.status)
+        await self.idempotency.save_response(
+            scope="refund",
+            key=idempotency_key,
+            request_hash=request_hash,
+            status_code=201,
+            body=body,
+        )
+        return ServiceResult(
+            status_code=201,
+            body=body,
+            idempotent_replay=True,
+            payment_id=payment_id,
+        )
+
+    async def create_refund(
+        self,
+        *,
+        payment_id: UUID,
+        idempotency_key: str,
+        request: RefundCreateRequest,
+    ) -> ServiceResult:
+        request_hash = compute_request_hash(
+            {"payment_id": str(payment_id), "amount_minor": request.amount_minor}
+        )
+
+        cached = await self.idempotency.get_cached_response(
+            scope="refund",
+            key=idempotency_key,
+            request_hash=request_hash,
+        )
+        if cached is not None:
+            return ServiceResult(
+                status_code=cached.status_code,
+                body=cached.body,
+                idempotent_replay=True,
+                payment_id=payment_id,
+            )
+
+        lock_token, raced_cached = await self.idempotency.acquire_lock(
+            scope="refund",
+            key=idempotency_key,
+            request_hash=request_hash,
+        )
+        if raced_cached is not None:
+            return ServiceResult(
+                status_code=raced_cached.status_code,
+                body=raced_cached.body,
+                idempotent_replay=True,
+                payment_id=payment_id,
+            )
+
+        try:
+            try:
+                async with self.session.begin():
+                    existing_refund = (
+                        await self.session.execute(
+                            select(Refund).where(Refund.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_refund is not None:
+                        return await self._replay_refund_from_db(
+                            existing_refund=existing_refund,
+                            payment_id=payment_id,
+                            amount_minor=request.amount_minor,
+                            idempotency_key=idempotency_key,
+                            request_hash=request_hash,
+                        )
+
+                    payment = (
+                        await self.session.execute(
+                            select(Payment).where(Payment.id == payment_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if payment is None:
+                        raise PaymentNotFoundError(f"Payment {payment_id} not found")
+
+                    # Validate state machine allows refunding before checking amounts.
+                    if payment.status not in (
+                        PaymentStatus.SUCCESS.value,
+                        PaymentStatus.PARTIALLY_REFUNDED.value,
+                    ):
+                        transition_payment(payment.status, PaymentStatus.REFUNDED)
+
+                    already_refunded = await self._get_refunded_total(payment.id)
+                    new_total = already_refunded + request.amount_minor
+                    if new_total > payment.amount_minor:
+                        raise RefundAmountExceededError(
+                            f"Refund amount {request.amount_minor} exceeds remaining refundable amount "
+                            f"{payment.amount_minor - already_refunded}"
+                        )
+
+                    target_status = (
+                        PaymentStatus.REFUNDED
+                        if new_total == payment.amount_minor
+                        else PaymentStatus.PARTIALLY_REFUNDED
+                    )
+                    payment.status = transition_payment(payment.status, target_status).value
+                    payment.updated_at = datetime.now(timezone.utc)
+
+                    refund = Refund(
+                        payment_id=payment.id,
+                        idempotency_key=idempotency_key,
+                        amount_minor=request.amount_minor,
+                        status="succeeded",
+                    )
+                    self.session.add(refund)
+                    await self.session.flush()
+
+                    await ledger_service.record_refund_entries(
+                        self.session,
+                        payment_id=payment.id,
+                        refund_id=refund.id,
+                        amount_minor=request.amount_minor,
+                    )
+                    response_body = self._serialize_refund(refund, payment_status=payment.status)
+            except IntegrityError:
+                async with self.session.begin():
+                    existing_refund = (
+                        await self.session.execute(
+                            select(Refund).where(Refund.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_refund is None:
+                        raise
+                    return await self._replay_refund_from_db(
+                        existing_refund=existing_refund,
+                        payment_id=payment_id,
+                        amount_minor=request.amount_minor,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                    )
+
+            await self.idempotency.save_response(
+                scope="refund",
+                key=idempotency_key,
+                request_hash=request_hash,
+                status_code=201,
+                body=response_body,
+            )
+            return ServiceResult(
+                status_code=201,
+                body=response_body,
+                idempotent_replay=False,
+                payment_id=payment_id,
+            )
+        finally:
+            await self.idempotency.release_lock(
+                scope="refund",
+                key=idempotency_key,
+                token=lock_token,
+            )
