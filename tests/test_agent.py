@@ -67,6 +67,7 @@ def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
     llm = FakeLLM(
         [
             {
+                "competing_hypotheses": ["postgres_stopped", "wrong_db_password"],
                 "hypothesis_root_cause": "postgres_stopped",
                 "reasoning": "postgres container exited",
                 "done": False,
@@ -74,6 +75,7 @@ def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
                 "next_args": {"service": "postgres", "since_minutes": 5, "limit": 10},
             },
             {
+                "competing_hypotheses": ["postgres_stopped", "wrong_db_password"],
                 "hypothesis_root_cause": "postgres_stopped",
                 "reasoning": "confirmed in logs",
                 "done": True,
@@ -145,6 +147,7 @@ def test_agent_executes_only_after_yes_approval(tmp_path: Path):
     llm = FakeLLM(
         [
             {
+                "competing_hypotheses": ["valkey_stopped", "valkey_maxmemory"],
                 "hypothesis_root_cause": "valkey_stopped",
                 "reasoning": "valkey down",
                 "done": False,
@@ -152,6 +155,7 @@ def test_agent_executes_only_after_yes_approval(tmp_path: Path):
                 "next_args": {"service": "valkey", "since_minutes": 5, "limit": 5},
             },
             {
+                "competing_hypotheses": ["valkey_stopped", "valkey_maxmemory"],
                 "hypothesis_root_cause": "valkey_stopped",
                 "reasoning": "confirmed",
                 "done": True,
@@ -324,3 +328,77 @@ def test_scenario_registers_sigint_and_sigterm_handlers():
     assert signal.SIGTERM in registered
     with pytest.raises(KeyboardInterrupt):
         registered[signal.SIGTERM](signal.SIGTERM, None)
+
+
+def test_graph_blocks_early_conclude_until_two_hypotheses_and_followup_call(tmp_path: Path):
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    llm = FakeLLM(
+        [
+            # Attempt 1: tries to stop early with only 1 hypothesis and no tool call
+            {
+                "competing_hypotheses": ["unknown"],
+                "hypothesis_root_cause": "unknown",
+                "reasoning": "only one guess",
+                "done": True,
+                "next_tool": None,
+                "next_args": {},
+            },
+            # Attempt 2: lists 2 competing hypotheses, still tries done=True without a follow-up call
+            {
+                "competing_hypotheses": ["hypothesis_a", "hypothesis_b"],
+                "hypothesis_root_cause": "unknown",
+                "reasoning": "still no follow-up",
+                "done": True,
+                "next_tool": None,
+                "next_args": {},
+            },
+            # Attempt 3: lists 2 competing hypotheses and runs 1 separating tool call
+            {
+                "competing_hypotheses": ["hypothesis_a", "hypothesis_b"],
+                "hypothesis_root_cause": "unknown",
+                "reasoning": "separating hypotheses",
+                "done": True,
+                "next_tool": "query_logs",
+                "next_args": {"service": "postgres", "since_minutes": 5, "limit": 10},
+            },
+            # Final conclude
+            {
+                "summary": "Concluded after separating hypotheses.",
+                "timeline": [],
+                "root_cause": "unknown",
+                "evidence": [],
+                "impact": "Unknown",
+                "fix": "Escalate",
+                "confidence": "low",
+                "proposed_action": "escalate",
+            },
+        ]
+    )
+
+    graph = build_agent_graph(
+        llm=llm,
+        tool_runner=lambda name, args: {"ok": True, "tool": name},
+        audit=audit,
+    )
+    cfg = {"configurable": {"thread_id": "t-gate"}}
+    final = graph.invoke(
+        {
+            "incident_id": "inc-test-gate",
+            "alert": DEFAULT_ALERT,
+            "project": "payment_lab",
+            "tool_calls": 0,
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "evidence_log": [],
+            "llm_chosen_calls": [],
+        },
+        cfg,
+    )
+    # 3 investigate LLM calls + 1 conclude LLM call = 4
+    assert final["llm_calls"] == 4
+    assert len(final["report"]["competing_hypotheses"]) == 2
+    assert len(final["report"]["llm_chosen_calls"]) == 1
+    assert final["report"]["llm_chosen_calls"][0]["tool"] == "query_logs"
+    assert final["tool_calls"] == 7

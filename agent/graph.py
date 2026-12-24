@@ -15,6 +15,7 @@ from agent.report import write_incident_report
 from agent.taxonomy import ROOT_CAUSE_TAXONOMY, normalize_root_cause
 
 MAX_TOOL_CALLS = 10
+MAX_INVESTIGATE_STEPS = 8
 DEFAULT_ALERT = "Check the payment service."
 
 # Each counter uses label_replace with a distinct `counter` label so PromQL `or`
@@ -38,6 +39,9 @@ Domain facts:
 - Payment declines return HTTP 201 with status="failed", so evaluate payment health using `payments_total` metrics as well as HTTP status codes.
 - Valkey/Redis issues can leave HTTP responses mostly healthy because the app falls back to PostgreSQL; always inspect fallback counters, Redis error counters, and WARNING/ERROR logs.
 - Ledger integrity is checked via `get_ledger_state`, which also returns a read-only database activity summary (no SQL query text).
+- A metric showing a dependency down only indicates that it is unreachable, not why. Your conclusion must be backed by logs or container state that show the underlying cause.
+- "healthy" is only allowed if every anomaly in the evidence (restarts, die or OOM events, error rates) is explained.
+- Before concluding, list at least two competing hypotheses and make at least one follow-up tool call that separates them.
 - Respond with "unknown" if evidence is weak or inconclusive.
 - Only return valid JSON matching the requested schema. No markdown fences.
 
@@ -63,12 +67,15 @@ class AgentState(TypedDict, total=False):
     project: str
     tool_calls: int
     llm_calls: int
+    investigate_steps: int
     prompt_tokens: int
     output_tokens: int
     total_tokens: int
     evidence_log: list[dict[str, Any]]
     llm_chosen_calls: list[dict[str, Any]]
+    competing_hypotheses: list[str]
     hypothesis: dict[str, Any]
+    gate_feedback: str
     investigate_done: bool
     report: dict[str, Any]
     proposed_action: str
@@ -188,51 +195,93 @@ def build_agent_graph(
     def investigate(state: AgentState) -> dict[str, Any]:
         tool_calls = int(state.get("tool_calls", 0))
         remaining = max(0, MAX_TOOL_CALLS - tool_calls)
+        steps_used = int(state.get("investigate_steps", 0)) + 1
         evidence = list(state.get("evidence_log", []))
         chosen = list(state.get("llm_chosen_calls", []))
+        prev_competing = list(state.get("competing_hypotheses", []))
+        feedback = str(state.get("gate_feedback") or "")
 
         if remaining == 0:
-            return {"investigate_done": True}
+            return {"investigate_done": True, "investigate_steps": steps_used}
 
         evidence_json = json.dumps(evidence, default=str)[:16000]
+        feedback_block = f"\nRequirement not yet satisfied: {feedback}\n" if feedback else ""
         prompt = (
             f"Alert: {state['alert']}\n"
-            f"Remaining tool call budget: {remaining} (hard cap {MAX_TOOL_CALLS} total including initial triage).\n\n"
+            f"Remaining tool call budget: {remaining} (hard cap {MAX_TOOL_CALLS} total including initial triage).\n"
+            f"Follow-up calls made so far: {len(chosen)}.\n"
+            f"{feedback_block}\n"
             f"Collected evidence so far:\n{evidence_json}\n\n"
             f"{AVAILABLE_TOOLS_DESC}\n\n"
-            "Decide whether you have sufficient evidence to conclude, OR choose ONE follow-up read-only tool call "
-            "to verify or disconfirm your hypothesis. You may stop early by setting done=true.\n"
+            "You must list at least two competing hypotheses and make at least one follow-up read-only tool call "
+            "that separates them before setting done=true.\n"
             "Return JSON:\n"
-            '{"hypothesis_root_cause": "<taxonomy value>", "reasoning": "...", '
+            '{"competing_hypotheses": ["<hypothesis 1>", "<hypothesis 2>"], '
+            '"hypothesis_root_cause": "<taxonomy value>", "reasoning": "...", '
             '"done": true|false, "next_tool": "<tool name or null>", "next_args": {...}}'
         )
         parsed, llm_calls, p_tok, o_tok, t_tok = _call_llm(state, prompt)
 
+        raw_competing = parsed.get("competing_hypotheses")
+        if isinstance(raw_competing, list):
+            cleaned_competing = [str(item).strip() for item in raw_competing if str(item).strip()]
+            competing = cleaned_competing if len(cleaned_competing) >= len(prev_competing) else prev_competing
+        else:
+            competing = prev_competing
+
         updates: dict[str, Any] = {
             "hypothesis": parsed,
+            "competing_hypotheses": competing,
+            "investigate_steps": steps_used,
             "llm_calls": llm_calls,
             "prompt_tokens": p_tok,
             "output_tokens": o_tok,
             "total_tokens": t_tok,
+            "gate_feedback": "",
         }
 
         done_flag = bool(parsed.get("done", False))
         next_tool = str(parsed.get("next_tool") or "").strip()
         next_args = parsed.get("next_args") if isinstance(parsed.get("next_args"), dict) else {}
 
-        if done_flag or not next_tool or next_tool not in VALID_TOOL_NAMES:
+        # Execute follow-up call if valid and requested.
+        if next_tool and next_tool in VALID_TOOL_NAMES and (not done_flag or len(chosen) < 1):
+            s = {**state, "tool_calls": tool_calls}
+            result, new_tool_calls = _call_tool(s, next_tool, next_args)
+            chosen.append({"tool": next_tool, "args": next_args})
+            evidence.append({"step": "investigate", "tool": next_tool, "args": next_args, "result": result})
+            tool_calls = new_tool_calls
+            updates["evidence_log"] = evidence
+            updates["llm_chosen_calls"] = chosen
+            updates["tool_calls"] = tool_calls
+
+        # Graph-level enforcement: before concluding, require >= 2 competing hypotheses
+        # AND >= 1 follow-up tool call chosen by the LLM (unless cap/step limit reached).
+        has_enough_hypotheses = len(competing) >= 2
+        has_followup_call = len(chosen) >= 1
+        budget_exhausted = tool_calls >= MAX_TOOL_CALLS
+        steps_exhausted = steps_used >= MAX_INVESTIGATE_STEPS
+
+        if budget_exhausted or steps_exhausted:
             updates["investigate_done"] = True
             return updates
 
-        s = {**state, "tool_calls": tool_calls}
-        result, new_tool_calls = _call_tool(s, next_tool, next_args)
-        chosen.append({"tool": next_tool, "args": next_args})
-        evidence.append({"step": "investigate", "tool": next_tool, "args": next_args, "result": result})
+        if not has_enough_hypotheses:
+            updates["investigate_done"] = False
+            updates["gate_feedback"] = (
+                "Provide at least two distinct entries in competing_hypotheses before concluding."
+            )
+            return updates
 
-        updates["evidence_log"] = evidence
-        updates["llm_chosen_calls"] = chosen
-        updates["tool_calls"] = new_tool_calls
-        updates["investigate_done"] = new_tool_calls >= MAX_TOOL_CALLS
+        if not has_followup_call:
+            updates["investigate_done"] = False
+            updates["gate_feedback"] = (
+                "Make at least one follow-up tool call (set next_tool and next_args) "
+                "that separates your competing hypotheses before setting done=true."
+            )
+            return updates
+
+        updates["investigate_done"] = done_flag or not (next_tool in VALID_TOOL_NAMES)
         return updates
 
     def route_after_investigate(state: AgentState) -> str:
@@ -243,8 +292,10 @@ def build_agent_graph(
     def conclude(state: AgentState) -> dict[str, Any]:
         evidence_json = json.dumps(state.get("evidence_log", []), default=str)[:18000]
         hyp_json = json.dumps(state.get("hypothesis", {}), default=str)
+        competing_json = json.dumps(state.get("competing_hypotheses", []), default=str)
         prompt = (
             f"Alert: {state['alert']}\n\n"
+            f"Competing hypotheses considered:\n{competing_json}\n\n"
             f"Latest hypothesis:\n{hyp_json}\n\n"
             f"All collected evidence:\n{evidence_json}\n\n"
             "Produce the final incident report JSON:\n"
@@ -274,6 +325,7 @@ def build_agent_graph(
             "fix": str(parsed.get("fix") or "Escalate to an operator."),
             "confidence": str(parsed.get("confidence") or "low"),
             "proposed_action": proposed_action,
+            "competing_hypotheses": list(state.get("competing_hypotheses", [])),
             "llm_chosen_calls": list(state.get("llm_chosen_calls", [])),
         }
         audit.record(
@@ -283,6 +335,7 @@ def build_agent_graph(
                 "root_cause": root_cause,
                 "proposed_action": proposed_action,
                 "confidence": report["confidence"],
+                "competing_hypotheses": report["competing_hypotheses"],
                 "llm_chosen_calls": report["llm_chosen_calls"],
             },
         )
