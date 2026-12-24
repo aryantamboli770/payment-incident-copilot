@@ -753,6 +753,50 @@ def run_scenario(scenario: Dict[str, Any], *, hold: bool = False) -> Dict[str, A
             print(f"[{scenario_id}] Reset warning: {exc}", flush=True)
 
 
+def find_existing_lab_processes(self_pid: Optional[int] = None) -> List[str]:
+    """Return any already-running traffic.py or scenario.py processes (excluding self)."""
+    my_pid = self_pid if self_pid is not None else os.getpid()
+    res = subprocess.run(
+        ["ps", "-eo", "pid,command"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    hits: List[str] = []
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_str, cmd = parts
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if pid == my_pid:
+            continue
+        # Ignore shell or inline -c wrapper commands that merely mention script names.
+        if cmd.startswith(("zsh -c", "sh -c", "bash -c")) or " -c " in cmd:
+            continue
+        if "scripts/traffic.py" in cmd or "scripts/scenario.py" in cmd:
+            hits.append(f"{pid}: {cmd}")
+    return hits
+
+
+def preflight_no_stray_processes() -> None:
+    """Refuse to start if another traffic.py or scenario.py is already running."""
+    existing = find_existing_lab_processes()
+    if existing:
+        joined = "\n  ".join(existing)
+        print(
+            f"ERROR: Refusing to start — existing lab process(es) already running:\n  {joined}",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+
+
 def main() -> None:
     scenarios = load_scenarios()
     parser = argparse.ArgumentParser(description="Lab scenario runner for payment-copilot")
@@ -773,11 +817,13 @@ def main() -> None:
         return
 
     if args.command == "reset":
+        preflight_no_stray_processes()
         reset_stack()
         print("payment_lab stack reset and healthy.")
         return
 
     if args.command == "run":
+        preflight_no_stray_processes()
         if args.all:
             targets = list(scenarios.values())
         elif args.scenario_ids:
@@ -790,10 +836,11 @@ def main() -> None:
             print("Provide scenario ID(s) or --all.", file=sys.stderr)
             sys.exit(2)
 
-        def _handle_sigint(_sig: int, _frame: Any) -> None:
+        def _handle_termination(_sig: int, _frame: Any) -> None:
             raise KeyboardInterrupt
 
-        signal.signal(signal.SIGINT, _handle_sigint)
+        signal.signal(signal.SIGINT, _handle_termination)
+        signal.signal(signal.SIGTERM, _handle_termination)
 
         results: List[Dict[str, Any]] = []
         for s in targets:

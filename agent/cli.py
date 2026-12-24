@@ -116,6 +116,7 @@ async def _run_with_mcp(
                 "proposed_action": state_out.get("proposed_action", "escalate"),
                 "approval": state_out.get("approval", "n/a"),
                 "action_result": state_out.get("action_result", {}),
+                "llm_chosen_calls": (state_out.get("report") or {}).get("llm_chosen_calls", []),
                 "usage": (state_out.get("report") or {}).get("usage", {}),
                 "report_paths": state_out.get("report_paths", {}),
                 "summary": (state_out.get("report") or {}).get("summary", ""),

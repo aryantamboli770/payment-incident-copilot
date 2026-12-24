@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import signal
 import subprocess
+import sys
 from unittest.mock import patch
 
 from langgraph.types import Command
+import pytest
 
 from agent.audit import AuditLogger
 from agent.executor import execute_action
-from agent.graph import DEFAULT_ALERT, MAX_TOOL_CALLS, build_agent_graph
+from agent.graph import (
+    DEFAULT_ALERT,
+    ERROR_COUNTERS_PROMQL,
+    MAX_TOOL_CALLS,
+    PAYMENTS_AND_HTTP_PROMQL,
+    build_agent_graph,
+)
 from agent.llm import LLMResponse
 from agent.taxonomy import ROOT_CAUSE_TAXONOMY
+from scripts import scenario as scenario_mod
 
 
 class FakeLLM:
@@ -37,6 +47,14 @@ def test_taxonomy_has_healthy_unknown_and_distractors():
     assert "tls_certificate_expired" in ROOT_CAUSE_TAXONOMY
 
 
+def test_promql_labels_each_counter_separately():
+    for label in ("db_errors", "redis_errors", "redis_fallback", "rate_limited", "idempotency_replays"):
+        assert f'"counter", "{label}"' in ERROR_COUNTERS_PROMQL
+        assert "label_replace" in ERROR_COUNTERS_PROMQL
+    assert '"kind", "payments"' in PAYMENTS_AND_HTTP_PROMQL
+    assert '"kind", "http"' in PAYMENTS_AND_HTTP_PROMQL
+
+
 def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
     audit_path = tmp_path / "audit.jsonl"
     audit = AuditLogger(audit_path)
@@ -51,8 +69,16 @@ def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
             {
                 "hypothesis_root_cause": "postgres_stopped",
                 "reasoning": "postgres container exited",
-                "verify_tool": "query_logs",
-                "verify_args": {"service": "postgres", "since_minutes": 5, "limit": 10},
+                "done": False,
+                "next_tool": "query_logs",
+                "next_args": {"service": "postgres", "since_minutes": 5, "limit": 10},
+            },
+            {
+                "hypothesis_root_cause": "postgres_stopped",
+                "reasoning": "confirmed in logs",
+                "done": True,
+                "next_tool": None,
+                "next_args": {},
             },
             {
                 "summary": "PostgreSQL is stopped.",
@@ -84,11 +110,11 @@ def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
         "output_tokens": 0,
         "total_tokens": 0,
         "evidence_log": [],
+        "llm_chosen_calls": [],
     }
 
     graph.invoke(state, cfg)
     snap = graph.get_state(cfg)
-    # Must be paused BEFORE any action executes.
     assert snap.next
     assert executed == []
 
@@ -96,6 +122,9 @@ def test_agent_interrupts_and_rejects_without_running_action(tmp_path: Path):
     assert final["approval"] == "rejected"
     assert final["approved"] is False
     assert executed == [("start_postgres", False)]
+    assert final["report"]["llm_chosen_calls"] == [
+        {"tool": "query_logs", "args": {"service": "postgres", "since_minutes": 5, "limit": 10}}
+    ]
 
     audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines()]
     types = [ln["type"] for ln in audit_lines]
@@ -118,8 +147,16 @@ def test_agent_executes_only_after_yes_approval(tmp_path: Path):
             {
                 "hypothesis_root_cause": "valkey_stopped",
                 "reasoning": "valkey down",
-                "verify_tool": "query_logs",
-                "verify_args": {"service": "valkey", "since_minutes": 5, "limit": 5},
+                "done": False,
+                "next_tool": "query_logs",
+                "next_args": {"service": "valkey", "since_minutes": 5, "limit": 5},
+            },
+            {
+                "hypothesis_root_cause": "valkey_stopped",
+                "reasoning": "confirmed",
+                "done": True,
+                "next_tool": None,
+                "next_args": {},
             },
             {
                 "summary": "Valkey is stopped.",
@@ -152,6 +189,7 @@ def test_agent_executes_only_after_yes_approval(tmp_path: Path):
             "output_tokens": 0,
             "total_tokens": 0,
             "evidence_log": [],
+            "llm_chosen_calls": [],
         },
         cfg,
     )
@@ -177,8 +215,9 @@ def test_tool_call_cap_is_enforced(tmp_path: Path):
             {
                 "hypothesis_root_cause": "unknown",
                 "reasoning": "checking",
-                "verify_tool": "get_container_status",
-                "verify_args": {},
+                "done": False,
+                "next_tool": "get_container_status",
+                "next_args": {},
             },
             {
                 "summary": "Weak evidence.",
@@ -209,6 +248,7 @@ def test_tool_call_cap_is_enforced(tmp_path: Path):
             "output_tokens": 0,
             "total_tokens": 0,
             "evidence_log": [],
+            "llm_chosen_calls": [],
         },
         cfg,
     )
@@ -248,3 +288,39 @@ def test_executor_blocks_unapproved_and_non_allowlisted():
     assert r2["status"] == "escalated"
     assert r2["executed"] is False
     mock_run.assert_not_called()
+
+
+def test_scenario_preflight_blocks_when_existing_process_found():
+    fake_ps = subprocess.CompletedProcess(
+        ["ps", "-eo", "pid,command"],
+        0,
+        stdout="  PID COMMAND\n99999 python3 scripts/traffic.py --rps 5\n",
+        stderr="",
+    )
+    with patch("scripts.scenario.subprocess.run", return_value=fake_ps):
+        hits = scenario_mod.find_existing_lab_processes(self_pid=1)
+        assert len(hits) == 1
+        assert "scripts/traffic.py" in hits[0]
+        with pytest.raises(SystemExit) as exc:
+            scenario_mod.preflight_no_stray_processes()
+        assert exc.value.code == 2
+
+
+def test_scenario_registers_sigint_and_sigterm_handlers():
+    registered = {}
+
+    def fake_signal(sig, handler):
+        registered[sig] = handler
+
+    with (
+        patch("scripts.scenario.preflight_no_stray_processes"),
+        patch("scripts.scenario.run_scenario", return_value={"scenario_id": "00_healthy", "passed": True}),
+        patch("scripts.scenario.signal.signal", side_effect=fake_signal),
+        patch.object(sys, "argv", ["scenario.py", "run", "00_healthy"]),
+    ):
+        scenario_mod.main()
+
+    assert signal.SIGINT in registered
+    assert signal.SIGTERM in registered
+    with pytest.raises(KeyboardInterrupt):
+        registered[signal.SIGTERM](signal.SIGTERM, None)

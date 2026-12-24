@@ -17,6 +17,21 @@ from agent.taxonomy import ROOT_CAUSE_TAXONOMY, normalize_root_cause
 MAX_TOOL_CALLS = 10
 DEFAULT_ALERT = "Check the payment service."
 
+# Each counter uses label_replace with a distinct `counter` label so PromQL `or`
+# keeps every series independently and one counter can never mask another.
+ERROR_COUNTERS_PROMQL = (
+    'label_replace(sum(rate(db_errors_total[2m])) or vector(0), "counter", "db_errors", "", "") '
+    'or label_replace(sum(rate(redis_errors_total[2m])) or vector(0), "counter", "redis_errors", "", "") '
+    'or label_replace(sum(rate(redis_fallback_total[2m])) or vector(0), "counter", "redis_fallback", "", "") '
+    'or label_replace(sum(rate(rate_limited_total[2m])) or vector(0), "counter", "rate_limited", "", "") '
+    'or label_replace(sum(rate(idempotency_replays_total[2m])) or vector(0), "counter", "idempotency_replays", "", "")'
+)
+
+PAYMENTS_AND_HTTP_PROMQL = (
+    'label_replace(sum by (status) (rate(payments_total[2m])), "kind", "payments", "", "") '
+    'or label_replace(sum by (status) (rate(http_requests_total[2m])), "kind", "http", "", "")'
+)
+
 SYSTEM_PROMPT = f"""You are an SRE incident investigator analyzing a payment service through read-only telemetry tools.
 
 Domain facts:
@@ -39,6 +54,8 @@ AVAILABLE_TOOLS_DESC = """Available read-only tools:
 3. get_container_status()
 4. get_ledger_state()"""
 
+VALID_TOOL_NAMES = frozenset({"query_logs", "query_metrics", "get_container_status", "get_ledger_state"})
+
 
 class AgentState(TypedDict, total=False):
     incident_id: str
@@ -50,7 +67,9 @@ class AgentState(TypedDict, total=False):
     output_tokens: int
     total_tokens: int
     evidence_log: list[dict[str, Any]]
+    llm_chosen_calls: list[dict[str, Any]]
     hypothesis: dict[str, Any]
+    investigate_done: bool
     report: dict[str, Any]
     proposed_action: str
     approval: str
@@ -127,7 +146,6 @@ def build_agent_graph(
         evidence = list(state.get("evidence_log", []))
         tool_calls = int(state.get("tool_calls", 0))
 
-        # Initial triage: container status + core dependency/ledger metrics.
         r1, tool_calls = _call_tool(state, "get_container_status", {})
         evidence.append({"step": "detect", "tool": "get_container_status", "result": r1})
 
@@ -137,7 +155,7 @@ def build_agent_graph(
             "query_metrics",
             {"promql": "app_dependency_up or ledger_balanced", "minutes": 0},
         )
-        evidence.append({"step": "detect", "tool": "query_metrics", "result": r2})
+        evidence.append({"step": "detect", "tool": "query_metrics(deps_ledger)", "result": r2})
 
         return {"evidence_log": evidence, "tool_calls": tool_calls}
 
@@ -145,37 +163,13 @@ def build_agent_graph(
         evidence = list(state.get("evidence_log", []))
         tool_calls = int(state.get("tool_calls", 0))
 
-        # Gather payment outcome rates, error/fallback rates, and recent non-noisy app logs.
         s = {**state, "tool_calls": tool_calls}
-        r1, tool_calls = _call_tool(
-            s,
-            "query_metrics",
-            {
-                "promql": (
-                    "sum by (status) (rate(payments_total[2m])) "
-                    "or sum by (status) (rate(http_requests_total[2m]))"
-                ),
-                "minutes": 0,
-            },
-        )
-        evidence.append({"step": "gather", "tool": "query_metrics", "result": r1})
+        r1, tool_calls = _call_tool(s, "query_metrics", {"promql": PAYMENTS_AND_HTTP_PROMQL, "minutes": 0})
+        evidence.append({"step": "gather", "tool": "query_metrics(payments_http)", "result": r1})
 
         s = {**state, "tool_calls": tool_calls}
-        r2, tool_calls = _call_tool(
-            s,
-            "query_metrics",
-            {
-                "promql": (
-                    "sum(rate(db_errors_total[2m])) "
-                    "or sum(rate(redis_errors_total[2m])) "
-                    "or sum(rate(redis_fallback_total[2m])) "
-                    "or sum(rate(rate_limited_total[2m])) "
-                    "or sum(rate(idempotency_replays_total[2m]))"
-                ),
-                "minutes": 0,
-            },
-        )
-        evidence.append({"step": "gather", "tool": "query_metrics", "result": r2})
+        r2, tool_calls = _call_tool(s, "query_metrics", {"promql": ERROR_COUNTERS_PROMQL, "minutes": 0})
+        evidence.append({"step": "gather", "tool": "query_metrics(error_counters)", "result": r2})
 
         s = {**state, "tool_calls": tool_calls}
         r3, tool_calls = _call_tool(
@@ -191,19 +185,30 @@ def build_agent_graph(
 
         return {"evidence_log": evidence, "tool_calls": tool_calls}
 
-    def form_hypothesis(state: AgentState) -> dict[str, Any]:
-        evidence_json = json.dumps(state.get("evidence_log", []), default=str)[:14000]
+    def investigate(state: AgentState) -> dict[str, Any]:
+        tool_calls = int(state.get("tool_calls", 0))
+        remaining = max(0, MAX_TOOL_CALLS - tool_calls)
+        evidence = list(state.get("evidence_log", []))
+        chosen = list(state.get("llm_chosen_calls", []))
+
+        if remaining == 0:
+            return {"investigate_done": True}
+
+        evidence_json = json.dumps(evidence, default=str)[:16000]
         prompt = (
-            f"Alert: {state['alert']}\n\n"
-            f"Collected evidence:\n{evidence_json}\n\n"
+            f"Alert: {state['alert']}\n"
+            f"Remaining tool call budget: {remaining} (hard cap {MAX_TOOL_CALLS} total including initial triage).\n\n"
+            f"Collected evidence so far:\n{evidence_json}\n\n"
             f"{AVAILABLE_TOOLS_DESC}\n\n"
-            "Form your primary hypothesis and pick ONE follow-up tool call to verify or disconfirm it. "
+            "Decide whether you have sufficient evidence to conclude, OR choose ONE follow-up read-only tool call "
+            "to verify or disconfirm your hypothesis. You may stop early by setting done=true.\n"
             "Return JSON:\n"
             '{"hypothesis_root_cause": "<taxonomy value>", "reasoning": "...", '
-            '"verify_tool": "<tool name>", "verify_args": {...}}'
+            '"done": true|false, "next_tool": "<tool name or null>", "next_args": {...}}'
         )
         parsed, llm_calls, p_tok, o_tok, t_tok = _call_llm(state, prompt)
-        return {
+
+        updates: dict[str, Any] = {
             "hypothesis": parsed,
             "llm_calls": llm_calls,
             "prompt_tokens": p_tok,
@@ -211,27 +216,37 @@ def build_agent_graph(
             "total_tokens": t_tok,
         }
 
-    def verify_hypothesis(state: AgentState) -> dict[str, Any]:
-        evidence = list(state.get("evidence_log", []))
-        tool_calls = int(state.get("tool_calls", 0))
-        hyp = state.get("hypothesis") or {}
-        v_tool = str(hyp.get("verify_tool") or "").strip()
-        v_args = hyp.get("verify_args") if isinstance(hyp.get("verify_args"), dict) else {}
+        done_flag = bool(parsed.get("done", False))
+        next_tool = str(parsed.get("next_tool") or "").strip()
+        next_args = parsed.get("next_args") if isinstance(parsed.get("next_args"), dict) else {}
 
-        if v_tool in ("query_logs", "query_metrics", "get_container_status", "get_ledger_state"):
-            s = {**state, "tool_calls": tool_calls}
-            r, tool_calls = _call_tool(s, v_tool, v_args)
-            evidence.append({"step": "verify", "tool": v_tool, "args": v_args, "result": r})
+        if done_flag or not next_tool or next_tool not in VALID_TOOL_NAMES:
+            updates["investigate_done"] = True
+            return updates
 
-        return {"evidence_log": evidence, "tool_calls": tool_calls}
+        s = {**state, "tool_calls": tool_calls}
+        result, new_tool_calls = _call_tool(s, next_tool, next_args)
+        chosen.append({"tool": next_tool, "args": next_args})
+        evidence.append({"step": "investigate", "tool": next_tool, "args": next_args, "result": result})
+
+        updates["evidence_log"] = evidence
+        updates["llm_chosen_calls"] = chosen
+        updates["tool_calls"] = new_tool_calls
+        updates["investigate_done"] = new_tool_calls >= MAX_TOOL_CALLS
+        return updates
+
+    def route_after_investigate(state: AgentState) -> str:
+        if state.get("investigate_done", True) or int(state.get("tool_calls", 0)) >= MAX_TOOL_CALLS:
+            return "conclude"
+        return "investigate"
 
     def conclude(state: AgentState) -> dict[str, Any]:
-        evidence_json = json.dumps(state.get("evidence_log", []), default=str)[:16000]
+        evidence_json = json.dumps(state.get("evidence_log", []), default=str)[:18000]
         hyp_json = json.dumps(state.get("hypothesis", {}), default=str)
         prompt = (
             f"Alert: {state['alert']}\n\n"
-            f"Initial hypothesis:\n{hyp_json}\n\n"
-            f"All collected evidence (including verification step):\n{evidence_json}\n\n"
+            f"Latest hypothesis:\n{hyp_json}\n\n"
+            f"All collected evidence:\n{evidence_json}\n\n"
             "Produce the final incident report JSON:\n"
             "{\n"
             '  "summary": "concise summary",\n'
@@ -259,11 +274,17 @@ def build_agent_graph(
             "fix": str(parsed.get("fix") or "Escalate to an operator."),
             "confidence": str(parsed.get("confidence") or "low"),
             "proposed_action": proposed_action,
+            "llm_chosen_calls": list(state.get("llm_chosen_calls", [])),
         }
         audit.record(
             state["incident_id"],
             "proposal",
-            {"root_cause": root_cause, "proposed_action": proposed_action, "confidence": report["confidence"]},
+            {
+                "root_cause": root_cause,
+                "proposed_action": proposed_action,
+                "confidence": report["confidence"],
+                "llm_chosen_calls": report["llm_chosen_calls"],
+            },
         )
         return {
             "report": report,
@@ -325,17 +346,19 @@ def build_agent_graph(
     wf = StateGraph(AgentState)
     wf.add_node("detect", detect)
     wf.add_node("gather_evidence", gather_evidence)
-    wf.add_node("form_hypothesis", form_hypothesis)
-    wf.add_node("verify_hypothesis", verify_hypothesis)
+    wf.add_node("investigate", investigate)
     wf.add_node("conclude", conclude)
     wf.add_node("approval_interrupt", approval_interrupt)
     wf.add_node("execute_or_escalate", execute_or_escalate)
 
     wf.add_edge(START, "detect")
     wf.add_edge("detect", "gather_evidence")
-    wf.add_edge("gather_evidence", "form_hypothesis")
-    wf.add_edge("form_hypothesis", "verify_hypothesis")
-    wf.add_edge("verify_hypothesis", "conclude")
+    wf.add_edge("gather_evidence", "investigate")
+    wf.add_conditional_edges(
+        "investigate",
+        route_after_investigate,
+        {"investigate": "investigate", "conclude": "conclude"},
+    )
     wf.add_edge("conclude", "approval_interrupt")
     wf.add_edge("approval_interrupt", "execute_or_escalate")
     wf.add_edge("execute_or_escalate", END)
