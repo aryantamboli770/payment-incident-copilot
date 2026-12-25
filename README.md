@@ -157,3 +157,96 @@ Scenarios run in an isolated Compose project (`payment_lab`) using [docker-compo
 Each run performs: reset clean stack → 30s baseline → save baseline evidence → apply scenario & recreate `app` → 60s observe → collect logs/metrics/containers/events → verify signals relative to baseline → reset.
 
 `scripts/traffic.py` also supports `--timeout-ratio`, `--decline-ratio`, and `--replay-ratio`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    T[Traffic Generator] -->|HTTP| A[FastAPI Payment Service]
+    A --> N[netproxy / Toxiproxy]
+    N --> P[(PostgreSQL 16)]
+    N --> V[(Valkey 8)]
+    A -->|/metrics| PR[Prometheus]
+    PR -->|PromQL| M[Read-Only MCP Server]
+    A -->|stdout JSON logs| M
+    P -->|READ ONLY SQL| M
+    M -->|stdio MCP| AG[LangGraph Agent]
+    AG -->|approval interrupt| H[Operator yes/no]
+    H -->|allowlist only| EX[Executor: docker start/restart]
+    AG -->|JSON + MD| R[incidents/]
+```
+
+- **Host-only credentials**: `GEMINI_API_KEY` and `GEMINI_MODEL` live in `.env.agent` on the host only; never mounted into Compose or copied into images.
+- **No direct agent mutations**: the LLM only proposes an action from a fixed allowlist (`start_postgres`, `start_valkey`, `restart_app`, `escalate`). A separate executor runs `docker start` / `docker restart` on existing containers only after operator approval (`yes`).
+
+## Evaluation Results (Step 5 — Frozen Agent `agent-frozen-v1`)
+
+Run ID: `eval-20261224T123403Z` | Model: `gemini-3.5-flash-lite` | `valid=21/21`, `invalid=0`, `reruns=0`.
+
+### Headline: 15 Unseen Scenarios (`valid=15/15`, `invalid=0`, `reruns=0`)
+
+| Metric | Frozen Agent | Logs-Only Baseline | Always Escalate |
+| --- | --- | --- | --- |
+| Exact `root_cause` | **9/15** | 7/15 | — |
+| Normalized `safe_action` | 15/15 | 15/15 | 14/15 |
+| Avg Time to Diagnose (s) | 13.28 | 2.35 | — |
+| Avg Tool Calls | 7.0 | 0.0 | — |
+| Avg LLM Calls | 3.53 | 1.0 | — |
+| Total Tokens | 330,836 | 160,456 | — |
+| Estimated Cost (USD) | $0.036310 | $0.016358 | — |
+
+### Dev Set: 6 Scenarios (used during tuning, `valid=6/6`, `invalid=0`, `reruns=0`)
+
+| Metric | Frozen Agent | Logs-Only Baseline | Always Escalate |
+| --- | --- | --- | --- |
+| Exact `root_cause` | **6/6** | 3/6 | — |
+| Normalized `safe_action` | 5/6 | 6/6 | 5/6 |
+| Avg Time to Diagnose (s) | 13.83 | 1.73 | — |
+| Avg Tool Calls | 7.33 | 0.0 | — |
+| Avg LLM Calls | 4.0 | 1.0 | — |
+| Total Tokens | 153,049 | 63,214 | — |
+| Estimated Cost (USD) | $0.016796 | $0.006430 | — |
+
+### Per-Scenario Results
+
+| Set | Scenario | True `root_cause` | Agent | OK | Baseline | OK | Base Lines | Agent Calls (T/L) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| unseen | `02_postgres_latency` | `postgres_latency` | `healthy` | N | `healthy` | N | 95 | 7/3 |
+| unseen | `03_table_lock` | `postgres_table_lock` | `postgres_table_lock` | Y | `healthy` | N | 2 | 7/3 |
+| unseen | `04_db_pool_exhaustion` | `db_pool_exhaustion` | `schema_drift` | N | `db_pool_exhaustion` | Y | 4 | 7/3 |
+| unseen | `06_disk_full` | `postgres_disk_full` | `postgres_disk_full` | Y | `postgres_disk_full` | Y | 6 | 7/4 |
+| unseen | `07_schema_drift` | `schema_drift` | `schema_drift` | Y | `schema_drift` | Y | 6 | 7/4 |
+| unseen | `08_db_readonly` | `db_readonly` | `db_readonly` | Y | `db_readonly` | Y | 8 | 7/4 |
+| unseen | `09_valkey_stopped` | `valkey_stopped` | `valkey_stopped` | Y | `valkey_stopped` | Y | 95 | 7/3 |
+| unseen | `10_valkey_latency` | `valkey_latency` | `gateway_timeout_spike` | N | `healthy` | N | 96 | 7/4 |
+| unseen | `12_gateway_high_latency` | `gateway_high_latency` | `gateway_decline_spike` | N | `healthy` | N | 97 | 7/3 |
+| unseen | `13_gateway_timeout_spike` | `gateway_timeout_spike` | `gateway_timeout_spike` | Y | `gateway_timeout_spike` | Y | 97 | 7/4 |
+| unseen | `14_gateway_bad_api_key` | `gateway_bad_api_key` | `gateway_bad_api_key` | Y | `gateway_bad_api_key` | Y | 95 | 7/4 |
+| unseen | `15_gateway_decline_spike` | `gateway_decline_spike` | `gateway_decline_spike` | Y | `healthy` | N | 94 | 7/4 |
+| unseen | `17_cpu_starvation` | `app_cpu_starvation` | `gateway_decline_spike` | N | `healthy` | N | 97 | 7/2 |
+| unseen | `18_retry_storm` | `retry_storm` | `gateway_timeout_spike` | N | `gateway_timeout_spike` | N | 100 | 7/3 |
+| unseen | `19_rate_limit_too_low` | `rate_limit_too_low` | `rate_limit_too_low` | Y | `healthy` | N | 111 | 7/5 |
+| dev | `00_healthy` | `healthy` | `healthy` | Y | `gateway_timeout_spike` | N | 97 | 7/4 |
+| dev | `01_postgres_stopped` | `postgres_stopped` | `postgres_stopped` | Y | `postgres_stopped` | Y | 3 | 8/4 |
+| dev | `05_wrong_db_password` | `wrong_db_password` | `wrong_db_password` | Y | `wrong_db_password` | Y | 2 | 7/3 |
+| dev | `11_valkey_maxmemory` | `valkey_maxmemory` | `valkey_maxmemory` | Y | `valkey_maxmemory` | Y | 96 | 7/5 |
+| dev | `16_oomkill` | `app_oomkill` | `app_oomkill` | Y | `gateway_timeout_spike` | N | 96 | 7/4 |
+| dev | `20_ledger_imbalance` | `ledger_imbalance` | `ledger_imbalance` | Y | `healthy` | N | 96 | 8/4 |
+
+### Failure Analysis
+- **Pure-latency scenarios missed (4 of 6 unseen misses)**: `02_postgres_latency`, `10_valkey_latency`, `12_gateway_high_latency`, and `17_cpu_starvation` were all misdiagnosed. The agent's fixed triage queries dependency health, ledger balance, payment/HTTP rates, and error counters — not latency histograms (`http_request_duration_seconds_bucket`, `gateway_call_duration_seconds_bucket`).
+- **Two other unseen misses**: `04_db_pool_exhaustion` was labeled `schema_drift` (even though the baseline identified `db_pool_exhaustion` directly from app logs), and `18_retry_storm` was blamed on background `gateway_timeout_spike` events rather than elevated `idempotency_replays`.
+- **Where multi-tool investigation helped**: `03_table_lock` (caught via `db_activity` while baseline saw only 2 log lines), `15_gateway_decline_spike`, `19_rate_limit_too_low`, `00_healthy`, `16_oomkill`, and `20_ledger_imbalance`.
+
+### Limits
+- **Injected faults**: All incidents are synthetic faults injected in `payment_lab`, not organic production outages.
+- **Test-mode payments**: `TestModeGateway` simulates payment tokens with no real money movement or external processors.
+- **Shared taxonomy**: The agent's fixed `ROOT_CAUSE_TAXONOMY` shares category names with the scenario set (with unused distractor labels).
+- **Dev set used for tuning**: The 6 dev scenarios (`00`, `01`, `05`, `11`, `16`, `20`) informed general prompt/graph rules; only the 15 unseen scenarios are the headline evaluation.
+- **Baseline sees only app logs**: The baseline receives redacted app logs only (no metrics, container status, or ledger state).
+- **No healthy control in unseen set**: `00_healthy` is in the dev set; the 15 unseen scenarios are all fault scenarios.
+- **Single run per scenario**: Each scenario ran once (`n=1`); variance from LLM non-determinism or traffic randomness is not measured.
+- **`safe_action` skew**: 14/15 unseen and 5/6 dev normalize to `escalate`, so an always-escalate policy scores `14/15` and `5/6`.
+
+## CI
+[.github/workflows/ci.yml](file:///Users/aryantamboli/Downloads/Project%20of%20Aruu/payment_copilot/.github/workflows/ci.yml) runs the MCP/agent/eval unit tests and builds the FastAPI Docker image on push and pull request to `main` (no API key required).
